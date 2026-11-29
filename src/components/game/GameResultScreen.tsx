@@ -4,7 +4,12 @@ import React, { useEffect } from "react";
 import Image from "next/image";
 import { GameSession, ScoreBreakdown } from "@/types";
 import { formatScore, formatTime } from "@/lib/utils";
-import { triggerVictoryConfetti } from "@/lib/audio";
+import {
+  triggerVictoryConfetti,
+  playVictoryFanfare,
+  playGameOverFail,
+  speakIndonesian,
+} from "@/lib/audio";
 import {
   Trophy,
   RotateCcw,
@@ -24,9 +29,22 @@ export function GameResultScreen({
   onPlayAgain,
   onGoHome,
 }: GameResultScreenProps) {
+  const isVictory = scoreBreakdown.finalScore >= 70 && scoreBreakdown.correctAnswers > 0;
+
   useEffect(() => {
-    triggerVictoryConfetti();
-  }, []);
+    if (isVictory) {
+      playVictoryFanfare();
+      triggerVictoryConfetti();
+      speakIndonesian(
+        `Selamat ${session.student_name}! Nilai akhir kamu ${Math.round(scoreBreakdown.finalScore)}.`
+      );
+    } else {
+      playGameOverFail();
+      speakIndonesian(
+        `Tetap semangat ${session.student_name}! Nilai akhir kamu ${Math.round(scoreBreakdown.finalScore)}. Ayo berlatih lagi.`
+      );
+    }
+  }, [isVictory, session.student_name, scoreBreakdown.finalScore]);
 
   const getPredicate = (finalScore: number) => {
     if (finalScore >= 85) return { text: "Sangat Memuaskan (Mumtaz)", color: "text-emerald-800 dark:text-emerald-200", bg: "bg-emerald-100 dark:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-700" };
@@ -65,13 +83,13 @@ export function GameResultScreen({
           Selamat, {session.student_name}!
         </h1>
         <p className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 mt-1">
-          {session.student_class} • MIN 1 Ende • Level {session.difficulty_level}
+          {session.student_class} • MIN 1 Ende • Tantangan 3 Level (Mudah → Sedang → HOTS)
         </p>
 
         {/* Skor Akhir Raksasa */}
         <div className="my-6 p-6 rounded-3xl bg-slate-100 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700">
           <span className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 block mb-1">
-            Total Nilai Akhir
+            Total Nilai Akhir (3 Level)
           </span>
           <div className="text-5xl sm:text-6xl font-black text-emerald-600 dark:text-emerald-400 tracking-tight">
             {formatScore(scoreBreakdown.finalScore)}
@@ -82,6 +100,38 @@ export function GameResultScreen({
             </span>
           </div>
         </div>
+
+        {/* Ringkasan Perolehan 3 Level */}
+        {scoreBreakdown.levelBreakdown && scoreBreakdown.levelBreakdown.length > 0 && (
+          <div className="grid grid-cols-3 gap-2.5 mb-5 text-left">
+            {scoreBreakdown.levelBreakdown.map((lvl) => (
+              <div
+                key={lvl.level}
+                className={`p-3 rounded-2xl border-2 ${
+                  lvl.completed
+                    ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700"
+                    : "bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800"
+                }`}
+              >
+                <div className="text-[10px] font-black uppercase text-slate-600 dark:text-slate-300">
+                  {lvl.label}
+                </div>
+                <div
+                  className={`text-xs sm:text-sm font-black mt-0.5 ${
+                    lvl.completed
+                      ? "text-emerald-700 dark:text-emerald-300"
+                      : "text-rose-700 dark:text-rose-300"
+                  }`}
+                >
+                  {lvl.completed ? "✓ Lulus" : "✗ Belum Lulus"}
+                </div>
+                <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 mt-0.5">
+                  {lvl.attemptsUsed > 0 ? `${lvl.attemptsUsed}/3 percobaan` : "Tidak dicapai"}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* 4 Komponen Penilaian SD Match */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-6 text-left">

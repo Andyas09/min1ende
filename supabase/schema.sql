@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS public.questions (
     wrong_answers TEXT[] DEFAULT '{}',
     explanation TEXT NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT true,
+    deleted_at TIMESTAMPTZ DEFAULT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
@@ -116,7 +117,8 @@ CREATE TABLE IF NOT EXISTS public.game_sessions (
     reviewed_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
     reviewed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    completed_at TIMESTAMPTZ
+    completed_at TIMESTAMPTZ,
+    deleted_at TIMESTAMPTZ DEFAULT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_game_sessions_room ON public.game_sessions(room_code);

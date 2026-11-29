@@ -5,9 +5,15 @@ import { Question, QuestionInsert, CognitiveLevel, SubjectItem, Semester } from 
 import { BLOOM_LEVELS } from "@/lib/seed-data";
 import {
   getAllQuestionsForTeacher,
+  getDeletedQuestions,
   createQuestion,
   updateQuestion,
   deleteQuestion,
+  deleteAllQuestions,
+  restoreQuestion,
+  restoreAllQuestions,
+  permanentlyDeleteQuestion,
+  emptyQuestionTrash,
   uploadQuestionImage,
   getSubjects,
 } from "@/lib/supabase";
@@ -19,6 +25,7 @@ import {
   Filter,
   Edit2,
   Trash2,
+  RotateCcw,
   Image as ImageIcon,
   CheckCircle2,
   X,
@@ -41,6 +48,7 @@ export function QuestionBankTab({
   const isSubjectRestricted = !isAdmin && !!teacherSubject && teacherSubject !== "Semua Mapel";
 
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [deletedQuestions, setDeletedQuestions] = useState<Question[]>([]);
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
@@ -49,8 +57,10 @@ export function QuestionBankTab({
   const [selectedSemesterFilter, setSelectedSemesterFilter] = useState<"ALL" | Semester>("ALL");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
+  const [isTrashOpen, setIsTrashOpen] = useState(false);
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [keywordsInput, setKeywordsInput] = useState("");
+  const [deletingAll, setDeletingAll] = useState(false);
 
   // Form State
   const [formData, setFormData] = useState<QuestionInsert>({
@@ -70,11 +80,13 @@ export function QuestionBankTab({
 
   const loadData = async () => {
     setLoading(true);
-    const [qData, sData] = await Promise.all([
+    const [qData, delData, sData] = await Promise.all([
       getAllQuestionsForTeacher(),
+      getDeletedQuestions(),
       getSubjects(),
     ]);
     setQuestions(qData);
+    setDeletedQuestions(delData);
     setSubjects(sData);
     setLoading(false);
   };
@@ -189,15 +201,120 @@ export function QuestionBankTab({
   };
 
   const handleDelete = async (id: string) => {
-    if (confirm("Apakah Ustadz/Ustadzah yakin ingin menghapus soal pasangan ini?")) {
+    if (confirm("Pindahkan soal ini ke Tong Sampah? (Anda masih dapat memulihkannya nanti)")) {
       try {
         const success = await deleteQuestion(id);
         if (success) {
+          const moved = questions.find((q) => q.id === id);
           setQuestions((prev) => prev.filter((q) => q.id !== id));
+          if (moved) {
+            setDeletedQuestions((prev) => [{ ...moved, deleted_at: new Date().toISOString() }, ...prev]);
+          }
         }
       } catch (err: any) {
         alert(err?.message || "Gagal menghapus soal.");
       }
+    }
+  };
+
+  // Soal yang termasuk dalam hak akses user (semua untuk Admin, khusus mapel untuk Guru)
+  const scopedQuestions = isSubjectRestricted
+    ? questions.filter((q) => subjectMatches(q.subject, teacherSubject))
+    : questions;
+
+  const scopedDeletedQuestions = isSubjectRestricted
+    ? deletedQuestions.filter((q) => subjectMatches(q.subject, teacherSubject))
+    : deletedQuestions;
+
+  const handleDeleteAll = async () => {
+    if (scopedQuestions.length === 0) return;
+
+    const scopeText = isSubjectRestricted
+      ? `SEMUA (${scopedQuestions.length}) soal pada mata pelajaran "${teacherSubject}"`
+      : `SEMUA (${scopedQuestions.length}) soal di Bank Soal`;
+
+    if (
+      !confirm(
+        `Pindahkan ${scopeText} ke Tong Sampah? Anda masih dapat memulihkannya kembali dari menu Tong Sampah.`
+      )
+    ) {
+      return;
+    }
+
+    setDeletingAll(true);
+    try {
+      await deleteAllQuestions(isSubjectRestricted ? teacherSubject : undefined);
+      const now = new Date().toISOString();
+      const movedItems = scopedQuestions.map((q) => ({ ...q, deleted_at: now }));
+      setDeletedQuestions((prev) => [...movedItems, ...prev]);
+      if (isSubjectRestricted) {
+        setQuestions((prev) => prev.filter((q) => !subjectMatches(q.subject, teacherSubject)));
+      } else {
+        setQuestions([]);
+      }
+    } catch (err: any) {
+      alert(err?.message || "Gagal memindahkan semua soal ke Tong Sampah.");
+    } finally {
+      setDeletingAll(false);
+    }
+  };
+
+  const handleRestoreQuestion = async (q: Question) => {
+    try {
+      const restored = await restoreQuestion(q.id);
+      if (restored) {
+        setDeletedQuestions((prev) => prev.filter((item) => item.id !== q.id));
+        setQuestions((prev) => [restored, ...prev]);
+      }
+    } catch (err: any) {
+      alert(err?.message || "Gagal memulihkan soal.");
+    }
+  };
+
+  const handleRestoreAllQuestions = async () => {
+    if (scopedDeletedQuestions.length === 0) return;
+    try {
+      await restoreAllQuestions(isSubjectRestricted ? teacherSubject : undefined);
+      const restoredItems = scopedDeletedQuestions.map((q) => ({ ...q, deleted_at: null }));
+      setQuestions((prev) => [...restoredItems, ...prev]);
+      if (isSubjectRestricted) {
+        setDeletedQuestions((prev) => prev.filter((q) => !subjectMatches(q.subject, teacherSubject)));
+      } else {
+        setDeletedQuestions([]);
+      }
+    } catch (err: any) {
+      alert(err?.message || "Gagal memulihkan semua soal.");
+    }
+  };
+
+  const handlePermanentDeleteQuestion = async (q: Question) => {
+    if (!confirm("Hapus PERMANEN soal ini? Data tidak dapat dikembalikan lagi.")) return;
+    try {
+      await permanentlyDeleteQuestion(q.id);
+      setDeletedQuestions((prev) => prev.filter((item) => item.id !== q.id));
+    } catch (err: any) {
+      alert(err?.message || "Gagal menghapus permanen soal.");
+    }
+  };
+
+  const handleEmptyQuestionTrash = async () => {
+    if (scopedDeletedQuestions.length === 0) return;
+    if (
+      !confirm(
+        `Kosongkan Tong Sampah dan hapus PERMANEN ${scopedDeletedQuestions.length} soal? Tindakan ini tidak bisa dibatalkan.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await emptyQuestionTrash(isSubjectRestricted ? teacherSubject : undefined);
+      if (isSubjectRestricted) {
+        setDeletedQuestions((prev) => prev.filter((q) => !subjectMatches(q.subject, teacherSubject)));
+      } else {
+        setDeletedQuestions([]);
+      }
+    } catch (err: any) {
+      alert(err?.message || "Gagal mengosongkan Tong Sampah soal.");
     }
   };
 
@@ -256,6 +373,25 @@ export function QuestionBankTab({
           >
             <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             <span>Upload Soal (Excel / Word)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsTrashOpen(true)}
+            className="flex items-center justify-center gap-2 px-4 py-3 rounded-2xl font-black text-sm text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border-2 border-slate-300 dark:border-slate-700 shadow-sm active:scale-95 transition-transform cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+            <span>Tong Sampah ({scopedDeletedQuestions.length})</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={scopedQuestions.length === 0 || deletingAll}
+            onClick={handleDeleteAll}
+            className="flex items-center justify-center gap-2 px-4 py-3 rounded-2xl font-black text-sm text-rose-950 dark:text-rose-100 bg-rose-100 dark:bg-rose-950/80 hover:bg-rose-200 dark:hover:bg-rose-900 border-2 border-rose-300 dark:border-rose-800 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed active:scale-95 transition-transform cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+            <span>{deletingAll ? "Menghapus..." : "Hapus Semua Soal"}</span>
           </button>
 
           <button
@@ -722,6 +858,100 @@ export function QuestionBankTab({
           </div>
         </div>
       )}
+      {/* MODAL TONG SAMPAH SOAL (RECYCLE BIN) */}
+      {isTrashOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md animate-fade-in">
+          <div className="relative w-full max-w-3xl max-h-[88vh] flex flex-col bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border-2 border-slate-300 dark:border-slate-700 p-6 sm:p-8">
+            <button
+              type="button"
+              onClick={() => setIsTrashOpen(false)}
+              className="absolute top-5 right-5 p-2 rounded-full text-slate-500 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-50 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <h3 className="text-xl font-black text-slate-950 dark:text-slate-50 flex items-center gap-2">
+              <RotateCcw className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+              <span>Tong Sampah Bank Soal ({scopedDeletedQuestions.length})</span>
+            </h3>
+            <p className="text-xs font-bold text-slate-600 dark:text-slate-400 mt-1 mb-4">
+              Soal yang dihapus tersimpan di sini dan dapat dipulihkan kembali ke Bank Soal kapan saja.
+            </p>
+
+            {scopedDeletedQuestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <button
+                  type="button"
+                  onClick={handleRestoreAllQuestions}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-xs text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Pulihkan Semua ({scopedDeletedQuestions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleEmptyQuestionTrash}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-xs text-rose-900 dark:text-rose-100 bg-rose-100 dark:bg-rose-950/80 border border-rose-300 dark:border-rose-800 hover:bg-rose-200 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Kosongkan Tong Sampah</span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              {scopedDeletedQuestions.length === 0 ? (
+                <div className="p-10 text-center text-sm font-bold text-slate-500 border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
+                  Tong sampah kosong. Tidak ada soal yang terhapus.
+                </div>
+              ) : (
+                scopedDeletedQuestions.map((q) => (
+                  <div
+                    key={q.id}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-900 dark:text-slate-100">
+                          {q.subject}
+                        </span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-200">
+                          {q.difficulty_level}
+                        </span>
+                      </div>
+                      <p className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100 line-clamp-2">
+                        {q.question_text}
+                      </p>
+                      <p className="text-xs font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                        Jawaban: {q.answer_text}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreQuestion(q)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-black text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Pulihkan</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePermanentDeleteQuestion(q)}
+                        className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-100 dark:hover:bg-rose-950/60 border border-rose-200 dark:border-rose-800 cursor-pointer"
+                        title="Hapus Permanen"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL UPLOAD EXCEL */}
       <ExcelImportModal
         isOpen={isExcelModalOpen}

@@ -55,6 +55,7 @@ export interface Question {
   keywords?: string[]; // Kata kunci wajib dalam argumentasi
   explanation: string;
   is_active: boolean;
+  deleted_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -89,6 +90,7 @@ export interface QuestionUpdate {
   keywords?: string[];
   explanation?: string;
   is_active?: boolean;
+  deleted_at?: string | null;
 }
 
 export interface GameSession {
@@ -120,6 +122,7 @@ export interface GameSession {
   reviewed_at?: string | null;
   created_at: string;
   completed_at?: string | null;
+  deleted_at?: string | null;
   answers?: SessionAnswer[];
 }
 

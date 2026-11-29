@@ -80,15 +80,19 @@ export function RulesModal({ isOpen, onClose }: RulesModalProps) {
         <div className="space-y-2.5 mb-6 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200">
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
-            <span>Pilih 1 kartu soal (warna biru) dan 1 kartu jawaban (warna hijau).</span>
+            <span>Pilih 1 Kotak Kode Huruf Soal (A–T) dan 1 Kartu Jawaban tanpa kode yang dianggap cocok.</span>
           </div>
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
-            <span>Rekam suaramu atau ketik alasan mengapa kamu memilih pasangan kartu tersebut.</span>
+            <span>Setiap pasangan memiliki <strong>3 kesempatan</strong> di Level Mudah → jika benar langsung lanjut ke Level Sedang → lalu Level HOTS untuk mendapatkan Nilai Akhir.</span>
           </div>
           <div className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
-            <span>Tekan <strong>Verifikasi</strong> untuk mendengarkan SFX tepuk tangan (jika benar) atau ZONK (jika salah).</span>
+            <span>Soal yang sudah cocok dan benar otomatis tidak digunakan lagi oleh pasangan berikutnya.</span>
+          </div>
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
+            <span>Rekam suaramu atau ketik alasan mengapa kamu memilih pasangan kartu tersebut lalu tekan <strong>Verifikasi</strong>.</span>
           </div>
         </div>
 

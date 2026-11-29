@@ -42,6 +42,10 @@ export interface VerificationFeedback {
   argumentContent: string;
   audioUrl?: string;
   isGameOver?: boolean;
+  // Informasi level berjenjang (Mudah -> Sedang -> HOTS) & sisa kesempatan
+  currentLevelLabel?: string;
+  nextLevelLabel?: string;
+  attemptsLeft?: number;
   // Hasil pengecekan kata kunci argumentasi: true = sesuai, false = tidak sesuai, null = menunggu penilaian guru
   argumentValid?: boolean | null;
   matchedKeywords?: string[];
@@ -54,6 +58,14 @@ export interface ScoreWeights {
   time: number;           // 10%
 }
 
+export interface LevelScoreSummary {
+  level: CognitiveLevel;
+  label: string;
+  completed: boolean;
+  attemptsUsed: number;
+  argumentScore: number;
+}
+
 export interface ScoreBreakdown {
   scorePairing: number;
   scoreArgumentation: number;
@@ -64,6 +76,7 @@ export interface ScoreBreakdown {
   correctAnswers: number;
   timeSpentSeconds: number;
   timeLimitSeconds: number;
+  levelBreakdown?: LevelScoreSummary[];
 }
 
 export interface StudentRegistration {

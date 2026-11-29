@@ -4,7 +4,7 @@ import React, { useState, useEffect } from "react";
 import Image from "next/image";
 import { StudentRegistration, CognitiveLevel, SubjectItem, PlayerMode, ClassItem, Question } from "@/types";
 import { BLOOM_LEVELS } from "@/lib/seed-data";
-import { getSubjects, getClasses, DEFAULT_CLASSES, getQuestions } from "@/lib/supabase";
+import { getSubjects, getClasses, DEFAULT_CLASSES, getQuestions, getUsedQuestionIds } from "@/lib/supabase";
 import { subjectMatches } from "@/lib/game-engine";
 import {
   Sparkles,
@@ -47,16 +47,17 @@ export function StudentRegistrationForm({
   // 2. Mata Pelajaran & Materi & Bank Soal
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
   const [allActiveQuestions, setAllActiveQuestions] = useState<Question[]>([]);
+  const [usedQuestionIds, setUsedQuestionIds] = useState<Set<string>>(new Set());
   const [selectedSubject, setSelectedSubject] = useState<string>("ALL");
   const [selectedTopic, setSelectedTopic] = useState<string>("ALL");
 
-  // 3. Jumlah Pasangan Kartu (Sesuai Referensi Gambar UI)
-  const [cardPairsCount, setCardPairsCount] = useState<number>(6);
+  // 3. Jumlah Kartu Ditampilkan per Level (Maks 20 kartu A-T; cukup 1 soal benar untuk naik level)
+  const [cardPairsCount, setCardPairsCount] = useState<number>(20);
 
   // 4. Pengaturan Waktu
   const [timeLimitSeconds, setTimeLimitSeconds] = useState<number>(300); // Default 5 menit
 
-  // 5. Tingkat Kognitif Bloom
+  // 5. Tingkat Kognitif Awal (Selalu dimulai dari Mudah -> Sedang -> HOTS)
   const [difficulty, setDifficulty] = useState<CognitiveLevel>("Easy");
 
   // Load Daftar Mata Pelajaran, Kelas & Soal Aktif dari Supabase
@@ -79,6 +80,18 @@ export function StudentRegistrationForm({
     loadInitialLists();
   }, []);
 
+  // Muat daftar soal yang sudah dijawab benar pada Kode Sesi ini agar tidak terpakai lagi
+  useEffect(() => {
+    let active = true;
+    const normalizedRoom = roomCode.trim().toUpperCase() || "MIN1-ENDE";
+    getUsedQuestionIds(normalizedRoom).then((used) => {
+      if (active) setUsedQuestionIds(used);
+    });
+    return () => {
+      active = false;
+    };
+  }, [roomCode]);
+
   // Pool soal sesuai mapel dan materi terpilih
   const topicPool = React.useMemo(() => {
     if (allActiveQuestions.length === 0) return [];
@@ -99,32 +112,39 @@ export function StudentRegistrationForm({
     return byTopic.length > 0 ? byTopic : bySub;
   }, [allActiveQuestions, selectedSubject, selectedTopic]);
 
-  // Jumlah soal per tingkat kesulitan pada mapel & materi terpilih
-  const levelCounts = React.useMemo(
-    () => ({
-      Easy: topicPool.filter((q) => q.difficulty_level === "Easy").length,
-      Medium: topicPool.filter((q) => q.difficulty_level === "Medium").length,
-      HOTS: topicPool.filter((q) => q.difficulty_level === "HOTS").length,
-    }),
-    [topicPool]
+  // Pool soal yang BELUM terpakai pada Kode Sesi ini
+  const unusedTopicPool = React.useMemo(
+    () => topicPool.filter((q) => !usedQuestionIds.has(q.id)),
+    [topicPool, usedQuestionIds]
   );
 
-  // Otomatis pindah ke tingkat kesulitan yang tersedia jika level aktif kosong
-  useEffect(() => {
-    if (topicPool.length === 0) return;
-    if (levelCounts[difficulty] === 0) {
-      const firstAvailable = (["Easy", "Medium", "HOTS"] as CognitiveLevel[]).find(
-        (lvl) => levelCounts[lvl] > 0
-      );
-      if (firstAvailable) {
-        setDifficulty(firstAvailable);
-      }
-    }
-  }, [topicPool, levelCounts, difficulty]);
+  // Jumlah soal belum terpakai per tingkat kesulitan pada mapel & materi terpilih
+  const levelCounts = React.useMemo(
+    () => ({
+      Easy: unusedTopicPool.filter((q) => q.difficulty_level === "Easy").length,
+      Medium: unusedTopicPool.filter((q) => q.difficulty_level === "Medium").length,
+      HOTS: unusedTopicPool.filter((q) => q.difficulty_level === "HOTS").length,
+    }),
+    [unusedTopicPool]
+  );
 
-  // Jumlah soal tersedia untuk level kesulitan terpilih
-  const availableQuestionsCount =
-    levelCounts[difficulty] > 0 ? levelCounts[difficulty] : topicPool.length;
+  // Otomatis pilih level awal yang tersedia (prioritas Easy -> Medium -> HOTS)
+  useEffect(() => {
+    if (unusedTopicPool.length === 0) return;
+    const firstAvailable = (["Easy", "Medium", "HOTS"] as CognitiveLevel[]).find(
+      (lvl) => levelCounts[lvl] > 0
+    );
+    if (firstAvailable && difficulty !== firstAvailable) {
+      setDifficulty(firstAvailable);
+    }
+  }, [unusedTopicPool.length, levelCounts, difficulty]);
+
+  // Jumlah soal maksimal yang tersedia di antara 3 level
+  const availableQuestionsCount = Math.max(
+    levelCounts.Easy,
+    levelCounts.Medium,
+    levelCounts.HOTS
+  );
 
   // Sesuaikan jumlah soal terpilih agar tidak melebihi soal yang tersedia
   useEffect(() => {
@@ -172,6 +192,13 @@ export function StudentRegistrationForm({
       finalMembers = groupMembers.trim() || undefined;
     }
 
+    if (allActiveQuestions.length > 0 && unusedTopicPool.length === 0) {
+      alert(
+        "Semua soal pada Kode Sesi dan mapel ini sudah dijawab benar oleh pasangan sebelumnya. Silakan ganti Kode Sesi atau hubungi guru."
+      );
+      return;
+    }
+
     onStartGame({
       playerMode,
       studentName: finalName,
@@ -186,13 +213,13 @@ export function StudentRegistrationForm({
     });
   };
 
-  // Card Pairs Configuration (Model Kartu UI Berjejer seperti referensi)
+  // Card Pairs Configuration (N Soal & N Jawaban tanpa pengecoh)
   const PAIR_OPTIONS = [
     {
       pairs: 4,
-      cards: 4,
-      title: "4 Soal",
-      badge: "4 Pilihan Kartu",
+      cards: 8,
+      title: "4 Pasang",
+      badge: "4 Soal & 4 Jawaban",
       subtitle: "Sesi Cepat",
       icon: Target,
       accent: "from-blue-500 to-cyan-500",
@@ -201,9 +228,9 @@ export function StudentRegistrationForm({
     },
     {
       pairs: 6,
-      cards: 6,
-      title: "6 Soal",
-      badge: "4 Pilihan Kartu",
+      cards: 12,
+      title: "6 Pasang",
+      badge: "6 Soal & 6 Jawaban",
       subtitle: "Standar Kelas",
       icon: Zap,
       accent: "from-emerald-500 to-teal-500",
@@ -211,10 +238,10 @@ export function StudentRegistrationForm({
       bgActive: "bg-emerald-50/90 dark:bg-emerald-950/60 ring-2 ring-emerald-500",
     },
     {
-      pairs: 8,
-      cards: 8,
-      title: "8 Soal",
-      badge: "4 Pilihan Kartu",
+      pairs: 10,
+      cards: 20,
+      title: "10 Pasang",
+      badge: "10 Soal & 10 Jawaban",
       subtitle: "Tantangan Kritis",
       icon: Brain,
       accent: "from-amber-500 to-orange-500",
@@ -222,10 +249,10 @@ export function StudentRegistrationForm({
       bgActive: "bg-amber-50/90 dark:bg-amber-950/60 ring-2 ring-amber-500",
     },
     {
-      pairs: 10,
-      cards: 10,
-      title: "10 Soal",
-      badge: "4 Pilihan Kartu",
+      pairs: 20,
+      cards: 40,
+      title: "20 Pasang",
+      badge: "20 Soal (A–T)",
       subtitle: "Ujian Komprehensif",
       icon: Trophy,
       accent: "from-purple-500 to-rose-500",
@@ -515,35 +542,35 @@ export function StudentRegistrationForm({
           </div>
 
           {/* ======================================================== */}
-          {/* BAGIAN 4: PILIHAN JUMLAH SOAL PERMAINAN                  */}
+          {/* BAGIAN 4: JUMLAH KARTU PER LEVEL (MAKS 20 A-T)           */}
           {/* ======================================================== */}
           <div className="pt-2 border-t-2 border-slate-100 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
               <label className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 <Target className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                <span>4. Pilih Jumlah Soal Permainan</span>
+                <span>4. Jumlah Kartu Ditampilkan per Level (Cukup 1 Soal Benar/Level)</span>
               </label>
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-[11px] font-black text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-0.5 rounded-full border border-blue-200 dark:border-blue-800">
-                  Tersedia: {availableQuestionsCount} Soal
+                  Sisa Soal Belum Terpakai: {unusedTopicPool.length} Soal
                 </span>
                 <span className="text-[11px] font-black text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800">
-                  Terpilih: {cardPairsCount} Soal
+                  Maks. Kartu/Level: {cardPairsCount}
                 </span>
               </div>
             </div>
 
-            {availableQuestionsCount > 0 && availableQuestionsCount < 4 && (
+            {availableQuestionsCount > 0 && ![4, 6, 10, 20].includes(availableQuestionsCount) && (
               <div className="mb-2.5 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex items-center justify-between gap-2 text-xs font-bold text-amber-950 dark:text-amber-200">
                 <span>
-                  Mapel/materi ini saat ini memiliki {availableQuestionsCount} soal aktif.
+                  Mapel/materi ini memiliki {availableQuestionsCount} soal aktif (tanpa pengecoh).
                 </span>
                 <button
                   type="button"
                   onClick={() => setCardPairsCount(availableQuestionsCount)}
                   className="px-3 py-1 rounded-xl bg-amber-600 text-white font-black text-[11px] shrink-0 cursor-pointer"
                 >
-                  Pakai {availableQuestionsCount} Soal
+                  Pakai Semua ({availableQuestionsCount} Pasang)
                 </button>
               </div>
             )}
@@ -647,62 +674,60 @@ export function StudentRegistrationForm({
           </div>
 
           {/* ======================================================== */}
-          {/* BAGIAN 6: PILIHAN TINGKAT KESULITAN (GAMIFIED CARDS)      */}
+          {/* BAGIAN 6: ALUR 3 LEVEL BERJENJANG (MUDAH -> SEDANG -> HOTS) */}
           {/* ======================================================== */}
           <div className="pt-2 border-t-2 border-slate-100 dark:border-slate-800">
-            <label className="block text-xs font-black text-slate-900 dark:text-slate-100 mb-3 flex items-center gap-1.5">
-              <Brain className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>6. Pilih Tingkat Kesulitan Permainan</span>
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <label className="text-xs font-black text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Brain className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>6. Alur 3 Level Berjenjang (3 Kesempatan / Level)</span>
+              </label>
+              <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                1 Soal Benar → Naik Level
+              </span>
+            </div>
+            <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-3">
+              Setiap pasangan memulai dari Level Mudah (1 soal, maks. 3 kesempatan) → jika benar lanjut Level Sedang → jika benar lanjut Level HOTS → Nilai Akhir 3 Level. Soal yang sudah cocok & benar tidak dipakai lagi oleh pasangan lain.
+            </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {(
                 [
                   {
                     lvl: "Easy" as CognitiveLevel,
+                    step: "Tahap 1",
                     emoji: "🟢",
                     label: "MUDAH",
                     code: "C1 – C2",
                     codeSub: "Mengingat & Memahami",
-                    gradientBg: "from-emerald-500 to-green-600",
-                    gradientBgActive: "from-emerald-600 to-green-700",
-                    borderActive: "border-emerald-500 ring-emerald-500",
                     bgInactive: "bg-emerald-50/80 dark:bg-emerald-950/40",
-                    borderInactive: "border-emerald-200 dark:border-emerald-800 hover:border-emerald-400",
-                    glowColor: "shadow-emerald-500/30",
+                    borderInactive: "border-emerald-300 dark:border-emerald-800",
                     textInactive: "text-emerald-800 dark:text-emerald-200",
                   },
                   {
                     lvl: "Medium" as CognitiveLevel,
+                    step: "Tahap 2",
                     emoji: "🟡",
                     label: "SEDANG",
                     code: "C3 – C4",
                     codeSub: "Menerapkan & Menganalisis",
-                    gradientBg: "from-amber-500 to-orange-600",
-                    gradientBgActive: "from-amber-600 to-orange-700",
-                    borderActive: "border-amber-500 ring-amber-500",
                     bgInactive: "bg-amber-50/80 dark:bg-amber-950/40",
-                    borderInactive: "border-amber-200 dark:border-amber-800 hover:border-amber-400",
-                    glowColor: "shadow-amber-500/30",
+                    borderInactive: "border-amber-300 dark:border-amber-800",
                     textInactive: "text-amber-800 dark:text-amber-200",
                   },
                   {
                     lvl: "HOTS" as CognitiveLevel,
+                    step: "Tahap 3",
                     emoji: "🔴",
-                    label: "SULIT",
+                    label: "HOTS",
                     code: "C4 – C6",
                     codeSub: "Evaluasi & Berkreasi",
-                    gradientBg: "from-rose-500 to-red-600",
-                    gradientBgActive: "from-rose-600 to-red-700",
-                    borderActive: "border-rose-500 ring-rose-500",
                     bgInactive: "bg-rose-50/80 dark:bg-rose-950/40",
-                    borderInactive: "border-rose-200 dark:border-rose-800 hover:border-rose-400",
-                    glowColor: "shadow-rose-500/30",
+                    borderInactive: "border-rose-300 dark:border-rose-800",
                     textInactive: "text-rose-800 dark:text-rose-200",
                   },
                 ]
               ).map((opt) => {
-                const isSelected = difficulty === opt.lvl;
                 const info = BLOOM_LEVELS[opt.lvl];
                 const lvlCount = levelCounts[opt.lvl];
                 const isLevelUnavailable = allActiveQuestions.length > 0 && lvlCount === 0;
@@ -710,84 +735,30 @@ export function StudentRegistrationForm({
                 return (
                   <div
                     key={opt.lvl}
-                    onClick={() => {
-                      if (!isLevelUnavailable) setDifficulty(opt.lvl);
-                    }}
-                    className={`group relative rounded-3xl border-2 transition-all overflow-hidden select-none ${
+                    className={`relative rounded-3xl border-2 p-3.5 sm:p-4 flex flex-row sm:flex-col items-center sm:text-center gap-3 sm:gap-2 ${
                       isLevelUnavailable
-                        ? "opacity-40 cursor-not-allowed border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900"
-                        : isSelected
-                        ? `cursor-pointer ${opt.borderActive} ring-2 shadow-xl ${opt.glowColor} scale-[1.01] sm:scale-[1.02]`
-                        : `cursor-pointer ${opt.borderInactive} ${opt.bgInactive} shadow-sm hover:shadow-md`
+                        ? "opacity-50 border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900"
+                        : `${opt.borderInactive} ${opt.bgInactive}`
                     }`}
                   >
-                    {/* Kartu Berwarna Gradient untuk yang terpilih */}
-                    <div
-                      className={`p-3.5 sm:p-5 flex flex-row sm:flex-col items-center sm:text-center gap-3 sm:gap-2 transition-all ${
-                        isSelected
-                          ? `bg-gradient-to-b ${opt.gradientBg} text-white`
-                          : ""
-                      }`}
-                    >
-                      {/* Lingkaran Emoji Indikator */}
-                      <div
-                        className={`w-10 h-10 sm:w-14 sm:h-14 rounded-full flex items-center justify-center text-xl sm:text-3xl shrink-0 transition-transform group-hover:scale-110 ${
-                          isSelected
-                            ? "bg-white/25 shadow-lg"
-                            : "bg-white dark:bg-slate-800 shadow-sm border border-slate-200 dark:border-slate-700"
-                        }`}
+                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center text-xl sm:text-2xl shrink-0 bg-white dark:bg-slate-800 shadow-sm border border-slate-200 dark:border-slate-700">
+                      {opt.emoji}
+                    </div>
+                    <div className="flex-1 sm:flex-initial text-left sm:text-center min-w-0">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
+                        {opt.step} • {info.title}
+                      </span>
+                      <span className="block text-sm font-black text-slate-950 dark:text-slate-50">
+                        {opt.label}
+                      </span>
+                      <span
+                        className={`inline-block sm:block sm:w-full py-0.5 sm:py-1 px-2 sm:px-0 rounded-lg sm:rounded-xl text-[10px] font-black border mt-1 bg-white dark:bg-slate-800 ${opt.textInactive} border-slate-200 dark:border-slate-700`}
                       >
-                        {opt.emoji}
-                      </div>
-
-                      {/* Label Level & Kode Bloom */}
-                      <div className="flex-1 sm:flex-initial text-left sm:text-center min-w-0">
-                        <div className="flex items-center sm:justify-center gap-1.5 sm:block">
-                          <span
-                            className={`block text-xs sm:text-base font-black tracking-wide ${
-                              isSelected
-                                ? "text-white"
-                                : "text-slate-950 dark:text-slate-50"
-                            }`}
-                          >
-                            {opt.label}
-                          </span>
-                          <span
-                            className={`block text-[10px] sm:text-[11px] font-bold ${
-                              isSelected
-                                ? "text-white/80"
-                                : "text-slate-600 dark:text-slate-400"
-                            }`}
-                          >
-                            ({info.title})
-                          </span>
-                        </div>
-                        <span
-                          className={`inline-block sm:block sm:w-full py-0.5 sm:py-1.5 px-2 sm:px-0 rounded-lg sm:rounded-xl text-[9px] sm:text-[11px] font-black border mt-1 transition-colors ${
-                            isSelected
-                              ? "bg-white/20 text-white border-white/30"
-                              : `bg-white dark:bg-slate-800 ${opt.textInactive} border-slate-200 dark:border-slate-700`
-                          }`}
-                        >
-                          {opt.code} • {lvlCount > 0 ? `${lvlCount} Soal` : "Kosong"}
-                        </span>
-                        <p
-                          className={`text-[9px] sm:text-[10px] font-semibold leading-snug mt-1 hidden sm:block ${
-                            isSelected
-                              ? "text-white/75"
-                              : "text-slate-500 dark:text-slate-400"
-                          }`}
-                        >
-                          {opt.codeSub}
-                        </p>
-                      </div>
-
-                      {/* Indikator Terpilih */}
-                      {isSelected && (
-                        <div className="sm:absolute sm:top-2 sm:right-2 shrink-0">
-                          <CheckCircle2 className="w-5 h-5 text-white drop-shadow-md" />
-                        </div>
-                      )}
+                        {opt.code} • {lvlCount > 0 ? `${lvlCount} Soal Tersisa` : "Habis"}
+                      </span>
+                      <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 mt-1 hidden sm:block">
+                        {opt.codeSub}
+                      </p>
                     </div>
                   </div>
                 );
@@ -803,7 +774,7 @@ export function StudentRegistrationForm({
             className="w-full py-4 rounded-2xl font-black text-base text-white bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-2.5 active:scale-[0.99] transition-all cursor-pointer mt-4"
           >
             <Gamepad2 className="w-5 h-5" />
-            <span>Mulai Arena Make A Match ({cardPairsCount} Pasangan Kartu)</span>
+            <span>Mulai Tantangan 3 Level (Mudah → Sedang → HOTS)</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>

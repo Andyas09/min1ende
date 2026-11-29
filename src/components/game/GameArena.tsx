@@ -10,15 +10,18 @@ import {
   VerificationFeedback,
   GameSession,
   ScoreBreakdown,
+  CognitiveLevel,
+  LevelScoreSummary,
 } from "@/types";
 import {
   getFilteredQuestions,
+  getUsedQuestionIds,
   updateGameSession,
   saveSessionAnswer,
   uploadArgumentAudio,
 } from "@/lib/supabase";
-import { generateQuestionChoices, evaluateArgument } from "@/lib/game-engine";
-import { playCardClick, playTimerTick } from "@/lib/audio";
+import { shuffleArray, evaluateArgument } from "@/lib/game-engine";
+import { playCardClick, playTimerTick, unlockAudio } from "@/lib/audio";
 import { formatTime } from "@/lib/utils";
 import { ArgumentModal } from "./ArgumentModal";
 import { FeedbackModal } from "./FeedbackModal";
@@ -29,11 +32,7 @@ import {
   RotateCcw,
   Users,
   User,
-  ImageIcon,
-  ArrowRight,
-  BookOpen,
-  Award,
-  Layers,
+  HelpCircle,
 } from "lucide-react";
 import { motion } from "framer-motion";
 
@@ -45,7 +44,26 @@ interface GameArenaProps {
   onExitGame: () => void;
 }
 
-const OPTION_LABELS = ["A", "B", "C", "D"];
+/**
+ * Mengubah indeks 0 -> A, 1 -> B, ..., 19 -> T, 25 -> Z, 26 -> AA, dst.
+ */
+function getLetterCode(index: number): string {
+  let code = "";
+  let n = index;
+  while (n >= 0) {
+    code = String.fromCharCode(65 + (n % 26)) + code;
+    n = Math.floor(n / 26) - 1;
+  }
+  return code;
+}
+
+const LEVEL_ORDER: CognitiveLevel[] = ["Easy", "Medium", "HOTS"];
+const MAX_ATTEMPTS_PER_LEVEL = 3;
+const LEVEL_LABELS: Record<CognitiveLevel, string> = {
+  Easy: "Level 1: Mudah",
+  Medium: "Level 2: Sedang",
+  HOTS: "Level 3: HOTS",
+};
 
 export function GameArena({
   student,
@@ -55,10 +73,13 @@ export function GameArena({
   onExitGame,
 }: GameArenaProps) {
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [allQuestionsPool, setAllQuestionsPool] = useState<Question[]>([]);
-  const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(0);
-  const [currentChoices, setCurrentChoices] = useState<GameCard[]>([]);
+  const [questionCards, setQuestionCards] = useState<GameCard[]>([]);
+  const [answerCards, setAnswerCards] = useState<GameCard[]>([]);
 
+  const [currentLevelIndex, setCurrentLevelIndex] = useState<number>(0);
+  const [attemptsLeft, setAttemptsLeft] = useState<number>(MAX_ATTEMPTS_PER_LEVEL);
+
+  const [selectedQuestionCard, setSelectedQuestionCard] = useState<GameCard | null>(null);
   const [selectedAnswerCard, setSelectedAnswerCard] = useState<GameCard | null>(null);
 
   const [timeLeft, setTimeLeft] = useState<number>(timeLimitSeconds);
@@ -73,13 +94,24 @@ export function GameArena({
   const [currentFeedback, setCurrentFeedback] = useState<VerificationFeedback | null>(null);
   const [loadingArena, setLoadingArena] = useState(true);
 
-  // Refs to avoid stale closures in timer & async events
+  // Refs to avoid stale closures
   const isFinishedRef = useRef(false);
   const correctAnswersRef = useRef(0);
   const argumentScoresRef = useRef<number[]>([]);
   const timeSpentRef = useRef(0);
   const questionsRef = useRef<Question[]>([]);
   const sessionRef = useRef(session);
+  const levelPoolsRef = useRef<Record<CognitiveLevel, Question[]>>({
+    Easy: [],
+    Medium: [],
+    HOTS: [],
+  });
+  const pendingNextLevelIndexRef = useRef<number | null>(null);
+  const levelResultsRef = useRef<Record<CognitiveLevel, LevelScoreSummary>>({
+    Easy: { level: "Easy", label: LEVEL_LABELS.Easy, completed: false, attemptsUsed: 0, argumentScore: 0 },
+    Medium: { level: "Medium", label: LEVEL_LABELS.Medium, completed: false, attemptsUsed: 0, argumentScore: 0 },
+    HOTS: { level: "HOTS", label: LEVEL_LABELS.HOTS, completed: false, attemptsUsed: 0, argumentScore: 0 },
+  });
 
   sessionRef.current = session;
   correctAnswersRef.current = correctAnswersCount;
@@ -88,77 +120,123 @@ export function GameArena({
 
   const isUnlimited = timeLimitSeconds <= 0;
 
-  // Inisialisasi Arena: Memuat soal dan menyiapkan 4 pilihan kartu per soal
+  const setupLevelArena = useCallback((lvlIdx: number) => {
+    const lvl = LEVEL_ORDER[lvlIdx];
+    const pool = levelPoolsRef.current[lvl] || [];
+    setCurrentLevelIndex(lvlIdx);
+    setAttemptsLeft(MAX_ATTEMPTS_PER_LEVEL);
+    setSelectedQuestionCard(null);
+    setSelectedAnswerCard(null);
+    setQuestions(pool);
+    questionsRef.current = pool;
+
+    const qCards: GameCard[] = pool.map((q, idx) => ({
+      id: `qcard_${lvl}_${q.id}_${idx}`,
+      questionId: q.id,
+      type: "question",
+      content: q.question_text,
+      imageUrl: q.question_image_url || null,
+      isSelected: false,
+      isMatched: false,
+      isLocked: false,
+    }));
+
+    const aCards: GameCard[] = shuffleArray(pool).map((q, idx) => ({
+      id: `acard_${lvl}_${q.id}_${idx}`,
+      questionId: q.id,
+      type: "answer",
+      content: q.answer_text,
+      imageUrl: q.answer_image_url || null,
+      isSelected: false,
+      isMatched: false,
+      isLocked: false,
+    }));
+
+    setQuestionCards(qCards);
+    setAnswerCards(aCards);
+  }, []);
+
+  // Inisialisasi Arena 3 Level Berjenjang (Mudah -> Sedang -> HOTS)
+  // Soal yang sudah cocok & benar oleh pasangan sebelumnya tidak digunakan lagi.
   useEffect(() => {
     async function loadCards() {
       setLoadingArena(true);
 
-      const [filtered, allPool] = await Promise.all([
+      const [usedIds, easyAll, mediumAll, hotsAll] = await Promise.all([
+        getUsedQuestionIds(student.roomCode),
         getFilteredQuestions({
-          difficulty: student.difficultyLevel,
+          difficulty: "Easy",
           subject: student.subject,
           topic: student.topic,
           semester: student.semester,
         }),
         getFilteredQuestions({
+          difficulty: "Medium",
+          subject: student.subject,
+          topic: student.topic,
+          semester: student.semester,
+        }),
+        getFilteredQuestions({
+          difficulty: "HOTS",
           subject: student.subject,
           topic: student.topic,
           semester: student.semester,
         }),
       ]);
 
-      const pairsCount = student.cardPairsCount || 6;
-      const selected = filtered.slice(0, pairsCount);
-      setQuestions(selected);
-      questionsRef.current = selected;
-      setAllQuestionsPool(allPool);
+      const maxCards = student.cardPairsCount || 20;
+      levelPoolsRef.current = {
+        Easy: easyAll.filter((q) => !usedIds.has(q.id)).slice(0, maxCards),
+        Medium: mediumAll.filter((q) => !usedIds.has(q.id)).slice(0, maxCards),
+        HOTS: hotsAll.filter((q) => !usedIds.has(q.id)).slice(0, maxCards),
+      };
 
-      if (selected.length > 0) {
-        setCurrentQuestionIndex(0);
-        const choices = generateQuestionChoices(selected[0], allPool);
-        setCurrentChoices(choices);
+      const firstAvailableIdx = LEVEL_ORDER.findIndex(
+        (lvl) => levelPoolsRef.current[lvl].length > 0
+      );
+      if (firstAvailableIdx >= 0) {
+        setupLevelArena(firstAvailableIdx);
+      } else {
+        setQuestions([]);
+        setQuestionCards([]);
+        setAnswerCards([]);
       }
 
       setLoadingArena(false);
     }
 
     loadCards();
-  }, [student.difficultyLevel, student.subject, student.topic, student.cardPairsCount]);
+  }, [student.subject, student.topic, student.semester, student.cardPairsCount, student.roomCode, setupLevelArena]);
 
-  // Kalkulasi Skor Akhir 4 Pilar SD Match (40% + 30% + 20% + 10%)
+  // Kalkulasi Skor Akhir 3 Level (40% + 30% + 20% + 10%)
   const finishGame = useCallback(
     async (correctCount: number, finalTimeSpent: number) => {
       if (isFinishedRef.current) return;
       isFinishedRef.current = true;
       setIsTimerRunning(false);
 
-      const totalQ = questionsRef.current.length || 1;
-      // 1. Ketepatan Pasangan: 40% (rasio benar terhadap total soal)
+      const totalQ = 3; // 3 Level: Mudah, Sedang, HOTS
       const pairingRatio = Math.min(1, correctCount / totalQ);
       const pairingScore = Math.round(pairingRatio * 100);
 
-      // 2. Kualitas Argumentasi: 30% (rata-rata skor pengecekan kata kunci argumentasi)
       const recordedScores = argumentScoresRef.current;
       const argumentScore =
         recordedScores.length > 0
           ? Math.round(recordedScores.reduce((a, b) => a + b, 0) / recordedScores.length)
-          : correctCount > 0
-          ? 85
-          : 70;
+          : 0;
 
-      // 3. Aktivitas: 20% (keikutsertaan menyelesaikan soal & menyampaikan argumen)
-      const activityScore = Math.round((correctCount / totalQ) * 100);
+      const activityScore = Math.round((Math.min(totalQ, correctCount) / totalQ) * 100);
 
-      // 4. Ketepatan Waktu: 10% (rasio efisiensi sisa waktu)
       const timeScore =
         timeLimitSeconds > 0
           ? Math.round(Math.max(0, (timeLimitSeconds - finalTimeSpent) / timeLimitSeconds) * 100)
           : 100;
 
-      // Skor Akhir Total (100%)
       const finalScore = Math.round(
         pairingScore * 0.4 + argumentScore * 0.3 + activityScore * 0.2 + timeScore * 0.1
       );
+
+      const levelBreakdown = LEVEL_ORDER.map((lvl) => levelResultsRef.current[lvl]);
 
       const breakdown: ScoreBreakdown = {
         scorePairing: pairingScore,
@@ -170,6 +248,7 @@ export function GameArena({
         correctAnswers: correctCount,
         timeSpentSeconds: finalTimeSpent,
         timeLimitSeconds,
+        levelBreakdown,
       };
 
       const updated = await updateGameSession(sessionRef.current.id, {
@@ -198,12 +277,8 @@ export function GameArena({
 
       if (!isUnlimited) {
         setTimeLeft((prev) => {
-          if (prev <= 1) {
-            return 0;
-          }
-          if (prev <= 11) {
-            playTimerTick();
-          }
+          if (prev <= 1) return 0;
+          if (prev <= 11) playTimerTick();
           return prev - 1;
         });
       }
@@ -220,50 +295,45 @@ export function GameArena({
     }
   }, [timeLeft, isUnlimited, loadingArena, timeLimitSeconds, finishGame]);
 
-  const currentQ = questions[currentQuestionIndex];
+  // Buka Modal Argumentasi otomatis ketika Kartu Soal (huruf) dan Kartu Jawaban sudah sama-sama dipilih
+  useEffect(() => {
+    if (selectedQuestionCard && selectedAnswerCard) {
+      setIsArgumentModalOpen(true);
+    }
+  }, [selectedQuestionCard, selectedAnswerCard]);
 
-  // Objek GameCard untuk kartu soal aktif
-  const activeQuestionCard: GameCard = currentQ
-    ? {
-        id: `qcard_${currentQ.id}`,
-        questionId: currentQ.id,
-        type: "question",
-        content: currentQ.question_text,
-        imageUrl: currentQ.question_image_url || null,
-        isSelected: true,
-        isMatched: false,
-        isLocked: false,
-      }
-    : {
-        id: "empty",
-        questionId: "empty",
-        type: "question",
-        content: "",
-        isSelected: false,
-        isMatched: false,
-        isLocked: false,
-      };
+  // Handle Klik Kotak Kode Huruf Soal (Pemain 1) atau Kartu Jawaban (Pemain 2)
+  const handleCardClick = (card: GameCard) => {
+    if (card.isMatched || isArgumentModalOpen || currentFeedback) return;
 
-  // Handle Klik Kartu Pilihan Jawaban
-  const handleAnswerCardClick = (card: GameCard) => {
-    if (isArgumentModalOpen || currentFeedback) return;
     playCardClick();
-    setSelectedAnswerCard(card);
-    setIsArgumentModalOpen(true);
+
+    if (card.type === "question") {
+      if (selectedQuestionCard?.id === card.id) {
+        setSelectedQuestionCard(null);
+      } else {
+        setSelectedQuestionCard(card);
+      }
+    } else {
+      if (selectedAnswerCard?.id === card.id) {
+        setSelectedAnswerCard(null);
+      } else {
+        setSelectedAnswerCard(card);
+      }
+    }
   };
 
-  // Handle Verifikasi Argumentasi (Voice Note atau Teks)
+  // Handle Verifikasi Pasangan & Argumentasi
   const handleVerifyArgument = async (submission: ArgumentSubmission) => {
-    if (!selectedAnswerCard || !currentQ || !session) return;
+    if (!selectedQuestionCard || !selectedAnswerCard || !session) return;
 
+    unlockAudio();
     setIsArgumentModalOpen(false);
 
-    // 1. Cek apakah kartu jawaban yang dipilih murid adalah kartu yang tepat (bukan distractor)
-    const isCorrect =
-      selectedAnswerCard.questionId === currentQ.id &&
-      selectedAnswerCard.content.trim().toLowerCase() === currentQ.answer_text.trim().toLowerCase();
+    const isCorrect = selectedQuestionCard.questionId === selectedAnswerCard.questionId;
+    const currentQ = questions.find((q) => q.id === selectedQuestionCard.questionId);
 
-    // 2. Upload Audio jika jenis argumentasi adalah Voice Note
+    // Upload Audio jika jenis argumentasi adalah Voice Note
     let finalAudioUrl = submission.audioUrl;
     if (submission.type === "voice" && submission.audioBlob) {
       const uploadRes = await uploadArgumentAudio(
@@ -275,13 +345,13 @@ export function GameArena({
       }
     }
 
-    // 3. Evaluasi Kata Kunci Argumentasi
+    // Evaluasi Kata Kunci Argumentasi
     const textToEvaluate =
       submission.type === "text" ? submission.text || "" : submission.transcript || "";
 
     let argumentValid: boolean | null = null;
     let matchedKeywords: string[] = [];
-    if (textToEvaluate.trim().length > 0) {
+    if (currentQ && textToEvaluate.trim().length > 0) {
       const evalResult = evaluateArgument(textToEvaluate, currentQ);
       argumentValid = evalResult.valid;
       matchedKeywords = evalResult.matched;
@@ -292,7 +362,6 @@ export function GameArena({
       if (argumentValid === true) {
         provisionalArgScore = submission.type === "voice" ? 90 : 85;
       } else if (argumentValid === false) {
-        // Tidak ada kata kunci yang sesuai -> argumentasi dianggap tidak sesuai
         provisionalArgScore = 40;
       } else {
         provisionalArgScore = 80;
@@ -302,10 +371,10 @@ export function GameArena({
     }
     argumentScoresRef.current.push(provisionalArgScore);
 
-    // 4. Simpan jawaban ke session_answers Supabase
+    // Simpan ke session_answers Supabase
     await saveSessionAnswer({
       session_id: session.id,
-      question_id: currentQ.id,
+      question_id: selectedQuestionCard.questionId,
       user_answer_text: selectedAnswerCard.content,
       is_correct: isCorrect,
       argument_type: submission.type,
@@ -314,50 +383,96 @@ export function GameArena({
       argument_score: provisionalArgScore,
     });
 
-    const newCorrectCount = isCorrect ? correctAnswersCount + 1 : correctAnswersCount;
-    const newMatchedCount = matchedPairsCount + 1;
+    const activeLevel = LEVEL_ORDER[currentLevelIndex];
+    const currentLevelLabel = LEVEL_LABELS[activeLevel];
+    let isGameOver = false;
+    let nextLevelLabel: string | undefined = undefined;
+    let nextAttemptsLeft = attemptsLeft;
 
-    setCorrectAnswersCount(newCorrectCount);
-    setMatchedPairsCount(newMatchedCount);
-    correctAnswersRef.current = newCorrectCount;
+    if (isCorrect) {
+      const newMatchedCount = matchedPairsCount + 1;
+      const newCorrectCount = correctAnswersRef.current + 1;
 
-    // 5. Cek apakah ini soal terakhir
-    const isGameOver = currentQuestionIndex >= questions.length - 1;
+      setQuestionCards((prev) =>
+        prev.map((c) => (c.id === selectedQuestionCard.id ? { ...c, isMatched: true } : c))
+      );
+      setAnswerCards((prev) =>
+        prev.map((c) => (c.id === selectedAnswerCard.id ? { ...c, isMatched: true } : c))
+      );
+      setMatchedPairsCount(newMatchedCount);
+      setCorrectAnswersCount(newCorrectCount);
+      correctAnswersRef.current = newCorrectCount;
 
-    // 6. Tampilkan Feedback Modal (jika salah, kunci dan pembahasan dirahasiakan)
+      levelResultsRef.current[activeLevel] = {
+        level: activeLevel,
+        label: currentLevelLabel,
+        completed: true,
+        attemptsUsed: MAX_ATTEMPTS_PER_LEVEL - attemptsLeft + 1,
+        argumentScore: provisionalArgScore,
+      };
+
+      // Cari level berikutnya yang memiliki soal tersedia (Mudah -> Sedang -> HOTS)
+      const nextIdx = LEVEL_ORDER.findIndex(
+        (lvl, idx) => idx > currentLevelIndex && levelPoolsRef.current[lvl].length > 0
+      );
+      if (nextIdx === -1) {
+        isGameOver = true;
+        pendingNextLevelIndexRef.current = null;
+      } else {
+        isGameOver = false;
+        pendingNextLevelIndexRef.current = nextIdx;
+        nextLevelLabel = LEVEL_LABELS[LEVEL_ORDER[nextIdx]];
+      }
+    } else {
+      nextAttemptsLeft = attemptsLeft - 1;
+      setAttemptsLeft(nextAttemptsLeft);
+      pendingNextLevelIndexRef.current = null;
+
+      levelResultsRef.current[activeLevel] = {
+        level: activeLevel,
+        label: currentLevelLabel,
+        completed: false,
+        attemptsUsed: MAX_ATTEMPTS_PER_LEVEL - nextAttemptsLeft,
+        argumentScore: provisionalArgScore,
+      };
+
+      if (nextAttemptsLeft <= 0) {
+        isGameOver = true;
+      }
+    }
+
+    // Jika salah, kunci dan pembahasan dirahasiakan
     setCurrentFeedback({
       isCorrect,
-      questionText: currentQ.question_text,
+      questionText: selectedQuestionCard.content,
       chosenAnswerText: selectedAnswerCard.content,
-      correctAnswerText: isCorrect ? currentQ.answer_text : "",
-      explanation: isCorrect ? currentQ.explanation || "Penjelasan materi penguatan." : "",
+      correctAnswerText: isCorrect ? currentQ?.answer_text || "" : "",
+      explanation: isCorrect ? currentQ?.explanation || "Penjelasan materi penguatan." : "",
       argumentType: submission.type,
       argumentContent: submission.text || "Voice Note",
       audioUrl: finalAudioUrl,
       isGameOver,
+      currentLevelLabel,
+      nextLevelLabel,
+      attemptsLeft: nextAttemptsLeft,
       argumentValid,
       matchedKeywords,
     });
+
+    setSelectedQuestionCard(null);
+    setSelectedAnswerCard(null);
   };
 
-  // Lanjut setelah menutup modal feedback
   const handleNextAfterFeedback = () => {
     const isOver = currentFeedback?.isGameOver;
+    const nextLvlIdx = pendingNextLevelIndexRef.current;
+    pendingNextLevelIndexRef.current = null;
     setCurrentFeedback(null);
 
     if (isOver) {
       finishGame(correctAnswersRef.current, timeSpentRef.current);
-    } else {
-      // Pindah ke soal berikutnya
-      const nextIndex = currentQuestionIndex + 1;
-      setCurrentQuestionIndex(nextIndex);
-      setSelectedAnswerCard(null);
-
-      // Siapkan 4 pilihan kartu untuk soal berikutnya
-      if (questions[nextIndex]) {
-        const nextChoices = generateQuestionChoices(questions[nextIndex], allQuestionsPool);
-        setCurrentChoices(nextChoices);
-      }
+    } else if (nextLvlIdx !== null) {
+      setupLevelArena(nextLvlIdx);
     }
   };
 
@@ -369,13 +484,13 @@ export function GameArena({
           Menyiapkan Arena Kartu Make A Match...
         </h3>
         <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-1">
-          Menyiapkan pilihan kartu jawaban untuk soal aktif
+          Menyiapkan kotak kode huruf soal dan kartu jawaban tanpa pengecoh
         </p>
       </div>
     );
   }
 
-  if (!currentQ) {
+  if (questions.length === 0) {
     return (
       <div className="min-h-[50vh] flex flex-col items-center justify-center p-8 text-center">
         <h3 className="text-lg font-black text-slate-900 dark:text-slate-100 mb-2">
@@ -387,7 +502,7 @@ export function GameArena({
         <button
           type="button"
           onClick={onExitGame}
-          className="px-6 py-2.5 rounded-2xl bg-emerald-600 text-white font-black text-sm"
+          className="px-6 py-2.5 rounded-2xl bg-emerald-600 text-white font-black text-sm cursor-pointer"
         >
           Kembali ke Pendaftaran
         </button>
@@ -396,12 +511,18 @@ export function GameArena({
   }
 
   const isTimeCritical = timeLeft <= 30;
-  const progressPercent = Math.round(((currentQuestionIndex + 1) / questions.length) * 100);
+  const activeLevel = LEVEL_ORDER[currentLevelIndex];
+  const selectedQuestionIndex = selectedQuestionCard
+    ? questionCards.findIndex((c) => c.id === selectedQuestionCard.id)
+    : -1;
+  const selectedLetterCode =
+    selectedQuestionIndex >= 0 ? getLetterCode(selectedQuestionIndex) : null;
+  const progressPercent = Math.round((correctAnswersCount / 3) * 100);
 
   return (
-    <div className="max-w-6xl mx-auto px-4 py-4 sm:py-6 animate-fade-in">
+    <div className="max-w-7xl mx-auto px-4 py-4 sm:py-6 animate-fade-in">
       {/* Top Game Bar */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-800 shadow-sm mb-5">
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-800 shadow-sm mb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-black text-slate-950 dark:text-slate-50 text-base sm:text-lg flex items-center gap-1.5">
@@ -416,7 +537,7 @@ export function GameArena({
               {student.studentClass}
             </span>
             <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-950 dark:bg-blue-900/60 dark:text-blue-200 border border-blue-300 dark:border-blue-700">
-              {student.difficultyLevel}
+              {LEVEL_LABELS[activeLevel]}
             </span>
             {student.subject && (
               <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
@@ -436,14 +557,32 @@ export function GameArena({
           </div>
         </div>
 
-        {/* Progress & Countdown Timer */}
-        <div className="flex items-center justify-between sm:justify-end gap-4">
+        {/* Kesempatan, Progress Level & Countdown Timer */}
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 sm:gap-4">
+          {/* Sisa Kesempatan */}
+          <div
+            className={`px-3.5 py-1.5 rounded-2xl border-2 text-center ${
+              attemptsLeft === 1
+                ? "bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 animate-pulse"
+                : attemptsLeft === 2
+                ? "bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200"
+                : "bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200"
+            }`}
+          >
+            <span className="text-[10px] uppercase font-black block leading-tight">
+              Kesempatan Level Ini
+            </span>
+            <span className="text-xs sm:text-sm font-black">
+              {"❤️".repeat(Math.max(0, attemptsLeft))}{"🤍".repeat(Math.max(0, MAX_ATTEMPTS_PER_LEVEL - attemptsLeft))} ({attemptsLeft}/{MAX_ATTEMPTS_PER_LEVEL})
+            </span>
+          </div>
+
           <div className="text-left sm:text-right">
             <span className="text-[11px] text-slate-700 dark:text-slate-300 uppercase font-black block">
-              Progres Soal
+              Progres Level
             </span>
             <span className="text-xs sm:text-sm font-black text-slate-950 dark:text-slate-50">
-              Soal {currentQuestionIndex + 1} dari {questions.length}
+              {correctAnswersCount} / 3 Level Selesai
             </span>
           </div>
 
@@ -474,53 +613,107 @@ export function GameArena({
         </div>
       </div>
 
-      {/* Progress Bar Indikator Soal */}
-      <div className="w-full bg-slate-200 dark:bg-slate-800 h-2.5 rounded-full overflow-hidden mb-6 shadow-inner">
+      {/* Stepper 3 Level (Mudah -> Sedang -> HOTS) */}
+      <div className="grid grid-cols-3 gap-2 mb-3">
+        {LEVEL_ORDER.map((lvl, idx) => {
+          const isDone = levelResultsRef.current[lvl]?.completed;
+          const isCurrent = idx === currentLevelIndex;
+          const hasQuestions = (levelPoolsRef.current[lvl] || []).length > 0;
+          return (
+            <div
+              key={lvl}
+              className={`px-3 py-2 rounded-2xl border-2 text-center text-xs font-black transition-all ${
+                isDone
+                  ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-400 text-emerald-800 dark:text-emerald-200"
+                  : isCurrent
+                  ? "bg-blue-600 border-blue-700 text-white shadow-md shadow-blue-600/20"
+                  : !hasQuestions
+                  ? "bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-400 opacity-60"
+                  : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400"
+              }`}
+            >
+              {isDone ? "✓ " : isCurrent ? "▶ " : ""}
+              {LEVEL_LABELS[lvl]}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Progress Bar */}
+      <div className="w-full bg-slate-200 dark:bg-slate-800 h-2.5 rounded-full overflow-hidden mb-5 shadow-inner">
         <div
           className="bg-gradient-to-r from-emerald-500 via-teal-500 to-emerald-600 h-full transition-all duration-500 ease-out rounded-full"
           style={{ width: `${progressPercent}%` }}
         />
       </div>
 
-      {/* Arena Grid: 2 Kolom (Sisi Kiri: Kartu Soal Aktif • Sisi Kanan: 4 Pilihan Kartu Jawaban) */}
+      {/* Arena Grid: 2 Kolom (Kiri: Kotak Kode Huruf Kartu Soal • Kanan: Semua Kartu Jawaban Tanpa Kode) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 items-start">
-        {/* KOLOM 1 (5 Kolom): KARTU SOAL AKTIF (WARNA BIRU) */}
-        <div className="lg:col-span-5 space-y-3">
+        {/* KOLOM 1 (5 Kolom): KARTU SOAL — KOTAK KODE HURUF (A-T...) */}
+        <div className="lg:col-span-5 space-y-4">
           <div className="flex items-center justify-between px-1">
             <h3 className="text-xs font-black uppercase tracking-wider text-blue-900 dark:text-blue-300 flex items-center gap-2">
               <span className="w-3 h-3 rounded-full bg-blue-600 shadow-sm" />
-              <span>1. Kartu Soal Aktif</span>
+              <span>1. Kartu Soal (Pilih Kode Huruf)</span>
             </h3>
-            <span className="text-xs font-black text-blue-950 dark:text-blue-200 bg-blue-100 dark:bg-blue-950/70 px-3 py-1 rounded-full border border-blue-200 dark:border-blue-800">
-              Soal #{currentQuestionIndex + 1}
+            <span className="text-xs font-black text-blue-950 dark:text-blue-200 bg-blue-100 dark:bg-blue-950/70 px-2.5 py-0.5 rounded-full border border-blue-200 dark:border-blue-800">
+              {questionCards.filter((c) => !c.isMatched).length} Tersisa
             </span>
           </div>
 
-          {/* Kartu Soal Utama */}
-          <div className="relative p-6 sm:p-7 rounded-3xl border-2 border-blue-300 dark:border-blue-800 bg-gradient-to-b from-blue-50/90 to-blue-100/60 dark:from-slate-900 dark:to-blue-950/50 shadow-md flex flex-col justify-between min-h-[320px]">
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                <span className="text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full bg-blue-600 text-white shadow-sm">
-                  Kartu Soal
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] font-black px-2.5 py-0.5 rounded-md bg-blue-200/80 dark:bg-blue-900/60 text-blue-950 dark:text-blue-200 border border-blue-300 dark:border-blue-700">
-                    {currentQ.difficulty_level}
-                  </span>
-                  {currentQ.topic && (
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-blue-200 dark:border-slate-700 truncate max-w-[150px]">
-                      {currentQ.topic}
-                    </span>
+          {/* Kotak-Kotak Kode Huruf (A, B, C, ... sesuai jumlah soal) */}
+          <div className="grid grid-cols-4 sm:grid-cols-5 gap-2.5 p-4 rounded-3xl bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-800 shadow-sm">
+            {questionCards.map((card, idx) => {
+              const letter = getLetterCode(idx);
+              const isSelected = selectedQuestionCard?.id === card.id;
+
+              return (
+                <motion.button
+                  key={card.id}
+                  type="button"
+                  disabled={card.isMatched}
+                  whileHover={!card.isMatched ? { scale: 1.05 } : {}}
+                  whileTap={!card.isMatched ? { scale: 0.95 } : {}}
+                  onClick={() => handleCardClick(card)}
+                  className={`relative h-14 sm:h-16 rounded-2xl border-2 font-black text-lg sm:text-xl flex flex-col items-center justify-center transition-all select-none ${
+                    card.isMatched
+                      ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 opacity-55 cursor-default"
+                      : isSelected
+                      ? "bg-blue-600 text-white border-blue-700 shadow-lg shadow-blue-600/30 ring-2 ring-blue-400 cursor-pointer"
+                      : "bg-blue-50 dark:bg-slate-800 text-blue-950 dark:text-blue-200 border-blue-200 dark:border-blue-900 hover:border-blue-500 hover:bg-blue-100 dark:hover:bg-slate-700 cursor-pointer"
+                  }`}
+                  title={
+                    card.isMatched
+                      ? `Soal ${letter} sudah tercocokkan`
+                      : `Klik untuk membuka pertanyaan ${letter}`
+                  }
+                >
+                  <span>{letter}</span>
+                  {card.isMatched && (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 absolute top-1.5 right-1.5" />
                   )}
-                </div>
+                </motion.button>
+              );
+            })}
+          </div>
+
+          {/* Panel Pertanyaan yang Terbuka Setelah Klik Huruf */}
+          {selectedQuestionCard ? (
+            <div className="p-6 rounded-3xl border-2 border-blue-400 dark:border-blue-700 bg-gradient-to-b from-blue-50 to-blue-100/70 dark:from-slate-900 dark:to-blue-950/50 shadow-md animate-fade-in">
+              <div className="flex items-center justify-between mb-3">
+                <span className="text-xs font-black uppercase tracking-wider px-3 py-1 rounded-full bg-blue-600 text-white shadow-sm">
+                  Pertanyaan Kotak {selectedLetterCode}
+                </span>
+                <span className="text-[11px] font-bold text-blue-900 dark:text-blue-300">
+                  Kartu Soal Terbuka
+                </span>
               </div>
 
-              {/* Gambar Soal (Jika Tersedia) */}
-              {currentQ.question_image_url && (
-                <div className="relative w-full h-44 mb-4 rounded-2xl overflow-hidden border-2 border-blue-200 dark:border-blue-800 bg-white/80 dark:bg-slate-800 shadow-inner">
+              {selectedQuestionCard.imageUrl && (
+                <div className="relative w-full h-40 mb-3 rounded-2xl overflow-hidden border border-blue-200 dark:border-blue-800 bg-white/80 dark:bg-slate-800">
                   <Image
-                    src={currentQ.question_image_url}
-                    alt="Ilustrasi Soal"
+                    src={selectedQuestionCard.imageUrl}
+                    alt={`Ilustrasi Soal ${selectedLetterCode}`}
                     fill
                     className="object-contain p-2"
                     unoptimized
@@ -528,74 +721,84 @@ export function GameArena({
                 </div>
               )}
 
-              {/* Teks Soal */}
               <p className="text-base sm:text-lg font-black text-slate-950 dark:text-slate-50 leading-relaxed">
-                {currentQ.question_text}
+                {selectedQuestionCard.content}
+              </p>
+
+              <p className="mt-4 pt-3 border-t border-blue-200 dark:border-blue-800/60 text-xs font-bold text-blue-900 dark:text-blue-300">
+                Sekarang pasangan/pemain 2 dapat mencari dan mengetuk Kartu Jawaban yang tepat di sebelah kanan!
               </p>
             </div>
-
-            {/* Petunjuk Aksi */}
-            <div className="mt-6 pt-4 border-t-2 border-blue-200/60 dark:border-blue-800/60 flex items-center gap-2 text-xs font-bold text-blue-900 dark:text-blue-300">
-              <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span>Pilih salah satu kartu jawaban di samping yang menurutmu pasangan tepat!</span>
+          ) : (
+            <div className="p-6 rounded-3xl border-2 border-dashed border-blue-300 dark:border-blue-800 bg-blue-50/40 dark:bg-slate-900/60 text-center">
+              <HelpCircle className="w-8 h-8 text-blue-500 mx-auto mb-2" />
+              <p className="text-sm font-black text-slate-900 dark:text-slate-100">
+                Klik Salah Satu Kode Huruf ({getLetterCode(0)}–{getLetterCode(questionCards.length - 1)})
+              </p>
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-400 mt-1">
+                Pertanyaan akan muncul di sini setelah kotak huruf dipilih oleh pemain pertama.
+              </p>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* KOLOM 2 (7 Kolom): 4 PILIHAN KARTU JAWABAN (WARNA HIJAU/EMERALD) */}
+        {/* KOLOM 2 (7 Kolom): KARTU JAWABAN (SEMUA JAWABAN TANPA KODE) */}
         <div className="lg:col-span-7 space-y-3">
           <div className="flex items-center justify-between px-1">
             <h3 className="text-xs font-black uppercase tracking-wider text-emerald-900 dark:text-emerald-300 flex items-center gap-2">
               <span className="w-3 h-3 rounded-full bg-emerald-600 shadow-sm" />
-              <span>2. Pilih Kartu Pasangan Kunci</span>
+              <span>2. Kartu Jawaban (Pilih Pasangan yang Tepat)</span>
             </h3>
-            <span className="text-xs font-black text-emerald-900 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/70 px-3 py-1 rounded-full border border-emerald-200 dark:border-emerald-800">
-              {currentChoices.length} Pilihan Jawaban
+            <span className="text-xs font-black text-emerald-900 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/70 px-2.5 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800">
+              {answerCards.filter((c) => !c.isMatched).length} Tersisa
             </span>
           </div>
 
-          {/* Grid 4 Kartu Jawaban (1 Kunci Tepat, 3 Pengecoh) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
-            {currentChoices.map((card, idx) => {
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {answerCards.map((card) => {
               const isSelected = selectedAnswerCard?.id === card.id;
-              const optionLabel = OPTION_LABELS[idx] || `${idx + 1}`;
 
               return (
                 <motion.div
                   key={card.id}
-                  whileHover={{ scale: 1.02 }}
-                  whileTap={{ scale: 0.98 }}
-                  onClick={() => handleAnswerCardClick(card)}
-                  className={`group relative p-5 rounded-3xl border-2 cursor-pointer transition-all min-h-[145px] flex flex-col justify-between select-none ${
-                    isSelected
-                      ? "bg-emerald-600 text-white border-emerald-700 shadow-xl shadow-emerald-600/30 scale-[1.02]"
-                      : "bg-emerald-50/80 dark:bg-slate-900 border-emerald-200 dark:border-emerald-900/60 hover:border-emerald-400 dark:hover:border-emerald-600 shadow-sm hover:shadow-md"
+                  whileHover={!card.isMatched ? { scale: 1.02 } : {}}
+                  whileTap={!card.isMatched ? { scale: 0.98 } : {}}
+                  onClick={() => handleCardClick(card)}
+                  className={`relative p-4 sm:p-5 rounded-3xl border-2 transition-all min-h-[115px] flex flex-col justify-between select-none ${
+                    card.isMatched
+                      ? "bg-slate-100 dark:bg-slate-800/40 border-slate-300 dark:border-slate-800 opacity-40 cursor-default"
+                      : isSelected
+                      ? "bg-emerald-600 text-white border-emerald-700 shadow-xl shadow-emerald-600/30 scale-[1.02] cursor-pointer"
+                      : "bg-emerald-50/90 dark:bg-slate-900 border-emerald-200 dark:border-emerald-900 hover:border-emerald-400 dark:hover:border-emerald-700 shadow-sm cursor-pointer"
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center justify-between mb-1.5">
                     <span
-                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black transition-colors ${
-                        isSelected
-                          ? "bg-white text-emerald-700 shadow-sm"
-                          : "bg-emerald-200/90 text-emerald-950 dark:bg-emerald-950 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800"
-                      }`}
-                    >
-                      {optionLabel}
-                    </span>
-                    <span
-                      className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                      className={`text-[10px] font-black uppercase tracking-wide px-2.5 py-0.5 rounded-full ${
                         isSelected
                           ? "bg-emerald-500 text-white"
-                          : "bg-emerald-100 text-emerald-900 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                          : "bg-emerald-200/80 text-emerald-950 dark:bg-emerald-950 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800"
                       }`}
                     >
                       Kartu Jawaban
                     </span>
+                    {card.isMatched && <CheckCircle2 className="w-4 h-4 text-emerald-500" />}
                   </div>
 
-                  {/* Teks Jawaban */}
+                  {card.imageUrl && (
+                    <div className="relative w-full h-24 mb-2 rounded-xl overflow-hidden border border-emerald-200 dark:border-emerald-800 bg-white/50">
+                      <Image
+                        src={card.imageUrl}
+                        alt="Ilustrasi Jawaban"
+                        fill
+                        className="object-contain p-1"
+                        unoptimized
+                      />
+                    </div>
+                  )}
+
                   <p
-                    className={`text-sm sm:text-base font-black leading-snug my-2 ${
+                    className={`text-xs sm:text-sm font-black leading-snug ${
                       isSelected ? "text-white" : "text-slate-950 dark:text-slate-50"
                     }`}
                   >
@@ -604,36 +807,33 @@ export function GameArena({
 
                   <div className="mt-2 text-right">
                     <span
-                      className={`text-[11px] font-black inline-flex items-center gap-1 ${
+                      className={`text-[10px] font-extrabold ${
                         isSelected
                           ? "text-emerald-100"
-                          : "text-emerald-800 dark:text-emerald-400 group-hover:text-emerald-900 dark:group-hover:text-emerald-300"
+                          : card.isMatched
+                          ? "text-slate-400"
+                          : "text-emerald-800 dark:text-emerald-300"
                       }`}
                     >
-                      <span>Ketuk untuk memilih</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
+                      {card.isMatched
+                        ? "Tercocokkan"
+                        : isSelected
+                        ? "Terpilih"
+                        : "Ketuk untuk memilih"}
                     </span>
                   </div>
                 </motion.div>
               );
             })}
           </div>
-
-          {/* Banner Info Bantuan */}
-          <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-200 dark:border-amber-800/60 text-xs font-bold text-amber-950 dark:text-amber-200 flex items-center gap-2.5">
-            <Layers className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
-            <span>
-              Perhatikan baik-baik: Ada kartu jawaban yang benar dan ada kartu pengecoh yang salah. Setelah memilih kartu, kamu akan diminta menyampaikan alasan/argumenmu!
-            </span>
-          </div>
         </div>
       </div>
 
-      {/* MODAL ARGUMENTASI INTERAKTIF (Make A Match Digital) */}
-      {isArgumentModalOpen && selectedAnswerCard && (
+      {/* MODAL ARGUMENTASI INTERAKTIF */}
+      {isArgumentModalOpen && selectedQuestionCard && selectedAnswerCard && (
         <ArgumentModal
           isOpen={isArgumentModalOpen}
-          questionCard={activeQuestionCard}
+          questionCard={selectedQuestionCard}
           answerCard={selectedAnswerCard}
           onVerify={handleVerifyArgument}
           onCancel={() => {

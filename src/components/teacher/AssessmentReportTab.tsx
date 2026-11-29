@@ -2,7 +2,17 @@
 
 import React, { useState, useEffect } from "react";
 import { GameSession, SessionAnswer } from "@/types";
-import { getGameSessionsReport, updateArgumentScore, deleteGameSession, deleteAllGameSessions } from "@/lib/supabase";
+import {
+  getGameSessionsReport,
+  getDeletedGameSessions,
+  updateArgumentScore,
+  deleteGameSession,
+  deleteAllGameSessions,
+  restoreGameSession,
+  restoreAllGameSessions,
+  permanentlyDeleteGameSession,
+  emptyAssessmentTrash,
+} from "@/lib/supabase";
 import { formatScore, formatTime, formatDateIndonesia } from "@/lib/utils";
 import { AudioPlayer } from "@/components/AudioPlayer";
 import {
@@ -18,14 +28,17 @@ import {
   Eye,
   X,
   Trash2,
+  RotateCcw,
   Sparkles,
 } from "lucide-react";
 
 export function AssessmentReportTab() {
   const [sessions, setSessions] = useState<GameSession[]>([]);
+  const [deletedSessions, setDeletedSessions] = useState<GameSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSession, setSelectedSession] = useState<GameSession | null>(null);
+  const [isTrashOpen, setIsTrashOpen] = useState(false);
 
   // Score override state in review modal
   const [scoringAnswerId, setScoringAnswerId] = useState<string | null>(null);
@@ -36,8 +49,12 @@ export function AssessmentReportTab() {
 
   const loadSessions = async () => {
     setLoading(true);
-    const data = await getGameSessionsReport();
+    const [data, delData] = await Promise.all([
+      getGameSessionsReport(),
+      getDeletedGameSessions(),
+    ]);
     setSessions(data);
+    setDeletedSessions(delData);
     setLoading(false);
   };
 
@@ -100,29 +117,33 @@ export function AssessmentReportTab() {
     setSavingScore(false);
   };
 
-  // Handler Hapus Sesi
+  // Handler Hapus Sesi (Soft Delete -> Tong Sampah)
   const handleDeleteSession = async (sessionId: string) => {
-    if (confirm("Hapus rekaman sesi murid ini dari laporan?")) {
+    if (confirm("Pindahkan rekaman sesi murid ini ke Tong Sampah? (Nilai & jawaban tetap dapat dipulihkan nanti)")) {
       try {
         const ok = await deleteGameSession(sessionId);
         if (ok) {
+          const moved = sessions.find((s) => s.id === sessionId);
           setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+          if (moved) {
+            setDeletedSessions((prev) => [{ ...moved, deleted_at: new Date().toISOString() }, ...prev]);
+          }
           if (selectedSession?.id === sessionId) {
             setSelectedSession(null);
           }
         }
       } catch (err: any) {
-        alert(err?.message || "Gagal menghapus sesi assessment di Supabase.");
+        alert(err?.message || "Gagal memindahkan sesi assessment ke Tong Sampah.");
       }
     }
   };
 
-  // Handler Hapus Semua Assessment
+  // Handler Hapus Semua Assessment (Soft Delete -> Tong Sampah)
   const handleDeleteAllSessions = async () => {
     if (sessions.length === 0) return;
     if (
       !confirm(
-        `Apakah Anda yakin ingin menghapus SEMUA (${sessions.length}) data assessment murid secara permanen dari database Supabase? Tindakan ini tidak dapat dibatalkan.`
+        `Pindahkan SEMUA (${sessions.length}) data assessment murid ke Tong Sampah? Anda masih dapat memulihkannya kembali (termasuk jawaban, rekaman suara, dan nilai) dari menu Tong Sampah.`
       )
     ) {
       return;
@@ -132,13 +153,71 @@ export function AssessmentReportTab() {
     try {
       const ok = await deleteAllGameSessions();
       if (ok) {
+        const now = new Date().toISOString();
+        setDeletedSessions((prev) => [
+          ...sessions.map((s) => ({ ...s, deleted_at: now })),
+          ...prev,
+        ]);
         setSessions([]);
         setSelectedSession(null);
       }
     } catch (err: any) {
-      alert(err?.message || "Gagal menghapus semua assessment. Periksa kebijakan akses Supabase.");
+      alert(err?.message || "Gagal memindahkan semua assessment ke Tong Sampah.");
     } finally {
       setDeletingAll(false);
+    }
+  };
+
+  const handleRestoreSession = async (sess: GameSession) => {
+    try {
+      const restored = await restoreGameSession(sess.id);
+      if (restored) {
+        setDeletedSessions((prev) => prev.filter((s) => s.id !== sess.id));
+        setSessions((prev) => [restored, ...prev]);
+      }
+    } catch (err: any) {
+      alert(err?.message || "Gagal memulihkan sesi assessment.");
+    }
+  };
+
+  const handleRestoreAllSessions = async () => {
+    if (deletedSessions.length === 0) return;
+    try {
+      await restoreAllGameSessions();
+      const restoredList = deletedSessions.map((s) => ({ ...s, deleted_at: null }));
+      setSessions((prev) => [...restoredList, ...prev]);
+      setDeletedSessions([]);
+    } catch (err: any) {
+      alert(err?.message || "Gagal memulihkan semua assessment.");
+    }
+  };
+
+  const handlePermanentDeleteSession = async (sess: GameSession) => {
+    if (!confirm(`Hapus PERMANEN data assessment "${sess.student_name}"? Data tidak dapat dikembalikan.`)) {
+      return;
+    }
+    try {
+      await permanentlyDeleteGameSession(sess.id);
+      setDeletedSessions((prev) => prev.filter((s) => s.id !== sess.id));
+    } catch (err: any) {
+      alert(err?.message || "Gagal menghapus permanen sesi assessment.");
+    }
+  };
+
+  const handleEmptyAssessmentTrash = async () => {
+    if (deletedSessions.length === 0) return;
+    if (
+      !confirm(
+        `Kosongkan Tong Sampah dan hapus PERMANEN ${deletedSessions.length} data assessment? Tindakan ini tidak bisa dibatalkan.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await emptyAssessmentTrash();
+      setDeletedSessions([]);
+    } catch (err: any) {
+      alert(err?.message || "Gagal mengosongkan Tong Sampah assessment.");
     }
   };
 
@@ -265,6 +344,15 @@ export function AssessmentReportTab() {
           >
             <FileSpreadsheet className="w-4 h-4" />
             <span>Ekspor Rekap CSV / Excel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsTrashOpen(true)}
+            className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl font-black text-xs sm:text-sm text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border-2 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-95 transition-all shadow-sm cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+            <span>Tong Sampah ({deletedSessions.length})</span>
           </button>
 
           <button
@@ -582,6 +670,100 @@ export function AssessmentReportTab() {
               >
                 Tutup Asesmen
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL TONG SAMPAH ASSESSMENT (RECYCLE BIN) */}
+      {isTrashOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md animate-fade-in">
+          <div className="relative w-full max-w-3xl max-h-[88vh] flex flex-col bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border-2 border-slate-300 dark:border-slate-700 p-6 sm:p-8">
+            <button
+              type="button"
+              onClick={() => setIsTrashOpen(false)}
+              className="absolute top-5 right-5 p-2 rounded-full text-slate-500 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-50 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <h3 className="text-xl font-black text-slate-950 dark:text-slate-50 flex items-center gap-2">
+              <RotateCcw className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+              <span>Tong Sampah Assessment ({deletedSessions.length})</span>
+            </h3>
+            <p className="text-xs font-bold text-slate-600 dark:text-slate-400 mt-1 mb-4">
+              Data nilai, jawaban, dan rekaman suara murid yang dihapus tersimpan aman di sini dan dapat dipulihkan kembali.
+            </p>
+
+            {deletedSessions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <button
+                  type="button"
+                  onClick={handleRestoreAllSessions}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-xs text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Pulihkan Semua ({deletedSessions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleEmptyAssessmentTrash}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-xs text-rose-900 dark:text-rose-100 bg-rose-100 dark:bg-rose-950/80 border border-rose-300 dark:border-rose-800 hover:bg-rose-200 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Kosongkan Tong Sampah</span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              {deletedSessions.length === 0 ? (
+                <div className="p-10 text-center text-sm font-bold text-slate-500 border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
+                  Tong sampah kosong. Tidak ada data assessment yang terhapus.
+                </div>
+              ) : (
+                deletedSessions.map((sess) => (
+                  <div
+                    key={sess.id}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap mb-1">
+                        <span className="text-sm font-black text-slate-950 dark:text-slate-50">
+                          {sess.student_name}
+                        </span>
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200">
+                          Kelas {sess.student_class}
+                        </span>
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300">
+                          Nilai Akhir: {formatScore(sess.final_score)}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                        {sess.difficulty_level} • {sess.answers?.length || 0} jawaban tersimpan • {formatDateIndonesia(sess.created_at)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreSession(sess)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-black text-white bg-emerald-600 hover:bg-emerald-700 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Pulihkan</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePermanentDeleteSession(sess)}
+                        className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-100 dark:hover:bg-rose-950/60 border border-rose-200 dark:border-rose-800 cursor-pointer"
+                        title="Hapus Permanen"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

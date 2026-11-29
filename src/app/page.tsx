@@ -10,7 +10,9 @@ import { StudentRegistrationForm } from "@/components/game/StudentRegistration";
 import { GameArena } from "@/components/game/GameArena";
 import { GameResultScreen } from "@/components/game/GameResultScreen";
 import { StudentRegistration, GameSession, ScoreBreakdown } from "@/types";
-import { createGameSession, getFilteredQuestions, supabase, isSupabaseConfigured, clearBrowserDataCache } from "@/lib/supabase";
+import { createGameSession, supabase, isSupabaseConfigured, clearBrowserDataCache } from "@/lib/supabase";
+import { unlockAudio, playWelcomeSound, playGoodbyeSound, speakIndonesian } from "@/lib/audio";
+import { Sparkles, X, LogOut } from "lucide-react";
 
 export default function HomePage() {
   // Navigation / View State
@@ -84,6 +86,37 @@ export default function HomePage() {
   const [scoreBreakdown, setScoreBreakdown] = useState<ScoreBreakdown | null>(null);
   const [startingGame, setStartingGame] = useState(false);
 
+  // Banner / Toast Sambutan & Perpisahan (Kata-kata + Suara)
+  const [greetingBanner, setGreetingBanner] = useState<{
+    type: "welcome" | "goodbye";
+    role: "student" | "teacher";
+    title: string;
+    message: string;
+  } | null>(null);
+  const greetingTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showGreeting = (
+    type: "welcome" | "goodbye",
+    role: "student" | "teacher",
+    title: string,
+    message: string,
+    spokenText: string
+  ) => {
+    unlockAudio();
+    if (type === "welcome") {
+      playWelcomeSound();
+    } else {
+      playGoodbyeSound();
+    }
+    speakIndonesian(spokenText);
+
+    setGreetingBanner({ type, role, title, message });
+    if (greetingTimerRef.current) clearTimeout(greetingTimerRef.current);
+    greetingTimerRef.current = setTimeout(() => {
+      setGreetingBanner(null);
+    }, 5500);
+  };
+
   // Switch between Student and Teacher Area
   const handleSwitchView = (view: "student" | "teacher") => {
     if (view === "teacher") {
@@ -114,9 +147,19 @@ export default function HomePage() {
     } catch (e) {
       console.warn("Gagal menyimpan sesi guru ke localStorage:", e);
     }
+
+    const roleLabel = finalInfo.role === "admin" ? "Admin" : "Bapak/Ibu Guru";
+    showGreeting(
+      "welcome",
+      "teacher",
+      `Selamat Datang, ${finalInfo.name}! 👋`,
+      `Anda masuk sebagai ${roleLabel}. Selamat mengelola kelas, bank soal, dan laporan nilai siswa.`,
+      `Selamat datang ${finalInfo.name}! Selamat bertugas di Dashboard SD Match MIN 1 Ende.`
+    );
   };
 
   const handleTeacherLogout = async () => {
+    const leavingName = teacherInfo?.name || "Bapak/Ibu Guru";
     setTeacherInfo(null);
     setCurrentView("student");
     try {
@@ -128,23 +171,23 @@ export default function HomePage() {
     } catch (e) {
       console.warn("Gagal logout:", e);
     }
+
+    showGreeting(
+      "goodbye",
+      "teacher",
+      `Sampai Jumpa, ${leavingName}!`,
+      "Terima kasih telah menggunakan Dashboard Guru SD Match MIN 1 Ende.",
+      `Terima kasih ${leavingName}. Anda telah keluar dari dashboard guru. Sampai jumpa!`
+    );
   };
 
-  // Student Game Flow: Tepat 1 kali pembuatan sesi saat tombol Mulai ditekan
+  // Student Game Flow: Tepat 1 kali pembuatan sesi saat tombol Mulai ditekan (3 Level: Mudah -> Sedang -> HOTS)
   const handleStartGame = async (student: StudentRegistration) => {
     if (startingGame) return;
     setStartingGame(true);
 
     try {
-      const qList = await getFilteredQuestions({
-        difficulty: student.difficultyLevel,
-        subject: student.subject,
-        topic: student.topic,
-        semester: student.semester,
-      });
-
-      const targetPairs = student.cardPairsCount || 6;
-      const totalQuestionsCount = Math.min(targetPairs, qList.length);
+      const totalQuestionsCount = 3;
 
       const effectiveTime =
         student.timeLimitSeconds && student.timeLimitSeconds > 0
@@ -159,7 +202,7 @@ export default function HomePage() {
         subject: student.subject,
         topic: student.topic,
         room_code: student.roomCode,
-        difficulty_level: student.difficultyLevel,
+        difficulty_level: student.difficultyLevel || "Easy",
         total_questions: totalQuestionsCount,
         time_limit_seconds: effectiveTime,
         status: "in_progress",
@@ -168,6 +211,14 @@ export default function HomePage() {
       setCurrentStudent(student);
       setActiveSession(session);
       setGameState("playing");
+
+      showGreeting(
+        "welcome",
+        "student",
+        `Selamat Datang, ${student.studentName}! 🎉`,
+        `Kelas ${student.studentClass} siap memulai tantangan 3 Level (Mudah → Sedang → HOTS). Semangat ya!`,
+        `Selamat datang ${student.studentName}! Semangat mengerjakan tantangan 3 level di SD Match MIN 1 Ende!`
+      );
     } catch (err) {
       console.error("Gagal memulai sesi game:", err);
       alert("Gagal memulai sesi game. Silakan coba kembali.");
@@ -183,10 +234,22 @@ export default function HomePage() {
   };
 
   const handlePlayAgain = () => {
+    const leavingStudent = currentStudent?.studentName;
     setGameState("register");
     setActiveSession(null);
     setCompletedSession(null);
     setScoreBreakdown(null);
+    setCurrentStudent(null);
+
+    if (leavingStudent) {
+      showGreeting(
+        "goodbye",
+        "student",
+        `Terima Kasih, ${leavingStudent}! 👋`,
+        "Kamu sudah keluar dari sesi permainan. Sampai jumpa di tantangan berikutnya!",
+        `Terima kasih ${leavingStudent} sudah bermain di SD Match. Sampai jumpa lagi!`
+      );
+    }
   };
 
   return (
@@ -197,6 +260,47 @@ export default function HomePage() {
         onSwitchView={handleSwitchView}
         onOpenRules={() => setIsRulesOpen(true)}
       />
+
+      {/* Toast / Banner Sambutan Masuk & Perpisahan Keluar */}
+      {greetingBanner && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-lg animate-fade-in">
+          <div
+            className={`flex items-start gap-3 p-4 rounded-2xl shadow-2xl border-2 backdrop-blur-md ${
+              greetingBanner.type === "welcome"
+                ? "bg-emerald-50/95 dark:bg-emerald-950/95 border-emerald-400 dark:border-emerald-600 text-emerald-950 dark:text-emerald-50"
+                : "bg-amber-50/95 dark:bg-amber-950/95 border-amber-400 dark:border-amber-600 text-amber-950 dark:text-amber-50"
+            }`}
+          >
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                greetingBanner.type === "welcome"
+                  ? "bg-emerald-600 text-white"
+                  : "bg-amber-600 text-white"
+              }`}
+            >
+              {greetingBanner.type === "welcome" ? (
+                <Sparkles className="w-5 h-5" />
+              ) : (
+                <LogOut className="w-5 h-5" />
+              )}
+            </div>
+            <div className="flex-1 min-w-0">
+              <h4 className="text-sm font-black leading-tight">{greetingBanner.title}</h4>
+              <p className="text-xs font-semibold opacity-90 mt-1 leading-relaxed">
+                {greetingBanner.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGreetingBanner(null)}
+              className="p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer"
+              title="Tutup"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Container */}
       <main className="flex-1 flex flex-col justify-center">

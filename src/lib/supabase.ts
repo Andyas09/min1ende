@@ -573,7 +573,7 @@ export async function getFilteredQuestions(options?: QuestionFilterOptions): Pro
       .order("created_at", { ascending: false });
     if (error) throw error;
 
-    const all = (data || []) as Question[];
+    const all = ((data || []) as Question[]).filter((q) => !q.deleted_at);
     const bySubject =
       subject && subject !== "ALL" ? all.filter((q) => subjectMatches(q.subject, subject)) : all;
     const bySemester =
@@ -610,9 +610,27 @@ export async function getAllQuestionsForTeacher(): Promise<Question[]> {
       .order("created_at", { ascending: false });
 
     if (error) throw error;
-    return (data || []) as Question[];
+    return ((data || []) as Question[]).filter((q) => !q.deleted_at);
   } catch (err) {
     console.error("Gagal query questions guru dari Supabase:", err);
+    return [];
+  }
+}
+
+/**
+ * Ambil daftar soal yang berada di Tong Sampah (soft-deleted)
+ */
+export async function getDeletedQuestions(): Promise<Question[]> {
+  try {
+    const { data, error } = await supabase
+      .from("questions")
+      .select("*")
+      .order("deleted_at", { ascending: false });
+
+    if (error) throw error;
+    return ((data || []) as Question[]).filter((q) => Boolean(q.deleted_at));
+  } catch (err) {
+    console.error("Gagal query tong sampah soal dari Supabase:", err);
     return [];
   }
 }
@@ -695,9 +713,114 @@ export async function updateQuestion(id: string, updates: QuestionUpdate): Promi
 }
 
 export async function deleteQuestion(id: string): Promise<boolean> {
-  const { error } = await supabase.from("questions").delete().eq("id", id);
-  if (error) throw friendlyDbError(error, "Gagal menghapus soal.");
+  const now = new Date().toISOString();
+  const { error } = await (supabase.from("questions") as any)
+    .update({ deleted_at: now })
+    .eq("id", id);
+  if (error) {
+    if (isSchemaMissingError(error)) {
+      throw new Error(
+        "Kolom Tong Sampah (deleted_at) belum ada di Supabase. Jalankan file migrasi supabase/migrations/20261129_soft_delete_recycle_bin.sql di Supabase SQL Editor."
+      );
+    }
+    throw friendlyDbError(error, "Gagal memindahkan soal ke Tong Sampah.");
+  }
   return true;
+}
+
+/**
+ * Pindahkan semua soal (atau khusus mapel tertentu) ke Tong Sampah (Soft Delete)
+ */
+export async function deleteAllQuestions(subjectFilter?: string): Promise<number> {
+  const now = new Date().toISOString();
+  try {
+    const { data: allRows, error: fetchErr } = await supabase
+      .from("questions")
+      .select("id, subject, deleted_at");
+    if (fetchErr) {
+      if (isSchemaMissingError(fetchErr)) {
+        throw new Error(
+          "Kolom Tong Sampah (deleted_at) belum ada di Supabase. Jalankan file migrasi supabase/migrations/20261129_soft_delete_recycle_bin.sql di Supabase SQL Editor."
+        );
+      }
+      throw fetchErr;
+    }
+
+    const activeRows = (allRows || []).filter((q: any) => !q.deleted_at);
+    const targetIds =
+      subjectFilter && subjectFilter !== "ALL" && subjectFilter !== "Semua Mapel"
+        ? activeRows.filter((q: any) => subjectMatches(q.subject, subjectFilter)).map((q: any) => q.id)
+        : activeRows.map((q: any) => q.id);
+
+    if (targetIds.length === 0) return 0;
+
+    const { data: updated, error: updErr } = await (supabase.from("questions") as any)
+      .update({ deleted_at: now })
+      .in("id", targetIds)
+      .select("id");
+    if (updErr) throw updErr;
+    return updated ? updated.length : targetIds.length;
+  } catch (err: any) {
+    console.error("Error saat memindahkan semua soal ke Tong Sampah:", err);
+    throw friendlyDbError(err, "Gagal memindahkan soal ke Tong Sampah.");
+  }
+}
+
+/**
+ * Pulihkan 1 soal dari Tong Sampah
+ */
+export async function restoreQuestion(id: string): Promise<Question | null> {
+  const { data, error } = await (supabase.from("questions") as any)
+    .update({ deleted_at: null })
+    .eq("id", id)
+    .select()
+    .single();
+  if (error) throw friendlyDbError(error, "Gagal memulihkan soal.");
+  return data as Question;
+}
+
+/**
+ * Pulihkan semua soal dari Tong Sampah (sesuai cakupan mapel bila ada)
+ */
+export async function restoreAllQuestions(subjectFilter?: string): Promise<number> {
+  const deleted = await getDeletedQuestions();
+  const targetIds =
+    subjectFilter && subjectFilter !== "ALL" && subjectFilter !== "Semua Mapel"
+      ? deleted.filter((q) => subjectMatches(q.subject, subjectFilter)).map((q) => q.id)
+      : deleted.map((q) => q.id);
+  if (targetIds.length === 0) return 0;
+
+  const { data, error } = await (supabase.from("questions") as any)
+    .update({ deleted_at: null })
+    .in("id", targetIds)
+    .select("id");
+  if (error) throw friendlyDbError(error, "Gagal memulihkan semua soal.");
+  return data ? data.length : targetIds.length;
+}
+
+/**
+ * Hapus permanen 1 soal dari Tong Sampah
+ */
+export async function permanentlyDeleteQuestion(id: string): Promise<boolean> {
+  const { error } = await supabase.from("questions").delete().eq("id", id);
+  if (error) throw friendlyDbError(error, "Gagal menghapus permanen soal.");
+  return true;
+}
+
+/**
+ * Kosongkan Tong Sampah soal secara permanen
+ */
+export async function emptyQuestionTrash(subjectFilter?: string): Promise<number> {
+  const deleted = await getDeletedQuestions();
+  const targetIds =
+    subjectFilter && subjectFilter !== "ALL" && subjectFilter !== "Semua Mapel"
+      ? deleted.filter((q) => subjectMatches(q.subject, subjectFilter)).map((q) => q.id)
+      : deleted.map((q) => q.id);
+  if (targetIds.length === 0) return 0;
+
+  const { error } = await supabase.from("questions").delete().in("id", targetIds);
+  if (error) throw friendlyDbError(error, "Gagal mengosongkan Tong Sampah soal.");
+  return targetIds.length;
 }
 
 // ==============================================================================
@@ -798,59 +921,110 @@ export async function updateGameSession(
 }
 
 /**
- * Hapus sesi game langsung dari database Supabase
+ * Pindahkan sesi game ke Tong Sampah (Soft Delete — jawaban & nilai tetap aman untuk di-restore)
  */
 export async function deleteGameSession(sessionId: string): Promise<boolean> {
   try {
-    await (supabase.from("session_answers") as any).delete().eq("session_id", sessionId);
-    const { data, error } = await supabase
-      .from("game_sessions")
-      .delete()
+    const now = new Date().toISOString();
+    const { data, error } = await (supabase.from("game_sessions") as any)
+      .update({ deleted_at: now })
       .eq("id", sessionId)
       .select("id");
-    if (error) throw error;
+    if (error) {
+      if (isSchemaMissingError(error)) {
+        throw new Error(
+          "Kolom Tong Sampah (deleted_at) belum ada di Supabase. Jalankan file migrasi supabase/migrations/20261129_soft_delete_recycle_bin.sql di Supabase SQL Editor."
+        );
+      }
+      throw error;
+    }
     if (!data || data.length === 0) {
-      throw new Error(
-        "Database Supabase menolak penghapusan (kebijakan DELETE RLS belum aktif). Jalankan file migrasi supabase/migrations/20261127_revisi_soal_kelas.sql di Supabase SQL Editor."
-      );
+      throw new Error("Gagal memindahkan sesi ke Tong Sampah.");
     }
     return true;
   } catch (err: any) {
-    console.error("Error saat menghapus game_sessions di Supabase:", err);
+    console.error("Error saat memindahkan game_sessions ke Tong Sampah:", err);
     throw err;
   }
 }
 
 /**
- * Hapus seluruh riwayat assessment (session_answers & game_sessions) di database Supabase
+ * Pindahkan seluruh riwayat assessment aktif ke Tong Sampah (Soft Delete)
  */
 export async function deleteAllGameSessions(): Promise<boolean> {
   try {
-    const { error: ansErr } = await (supabase.from("session_answers") as any)
-      .delete()
-      .not("id", "is", null);
-    if (ansErr) throw ansErr;
-
-    const { error: sessErr } = await (supabase.from("game_sessions") as any)
-      .delete()
-      .not("id", "is", null);
-    if (sessErr) throw sessErr;
-
-    // Pastikan data benar-benar terhapus di Supabase (tidak terblokir RLS)
-    const { count } = await supabase
-      .from("game_sessions")
-      .select("id", { count: "exact", head: true });
-    if (count && count > 0) {
-      throw new Error(
-        "Data di Supabase tidak terhapus karena kebijakan DELETE RLS belum diaktifkan. Jalankan file migrasi supabase/migrations/20261127_revisi_soal_kelas.sql di Supabase SQL Editor."
-      );
+    const now = new Date().toISOString();
+    const { error } = await (supabase.from("game_sessions") as any)
+      .update({ deleted_at: now })
+      .is("deleted_at", null);
+    if (error) {
+      if (isSchemaMissingError(error)) {
+        throw new Error(
+          "Kolom Tong Sampah (deleted_at) belum ada di Supabase. Jalankan file migrasi supabase/migrations/20261129_soft_delete_recycle_bin.sql di Supabase SQL Editor."
+        );
+      }
+      throw error;
     }
-
     return true;
   } catch (err: any) {
-    console.error("Error saat menghapus semua game_sessions di Supabase:", err);
+    console.error("Error saat memindahkan semua game_sessions ke Tong Sampah:", err);
     throw err;
   }
+}
+
+/**
+ * Pulihkan 1 sesi assessment (beserta seluruh jawaban & rekaman audio) dari Tong Sampah
+ */
+export async function restoreGameSession(sessionId: string): Promise<GameSession | null> {
+  const { data, error } = await (supabase.from("game_sessions") as any)
+    .update({ deleted_at: null })
+    .eq("id", sessionId)
+    .select(`
+      *,
+      answers:session_answers (
+        *,
+        question:questions (*)
+      )
+    `)
+    .single();
+  if (error) throw friendlyDbError(error, "Gagal memulihkan sesi assessment.");
+  return data as GameSession;
+}
+
+/**
+ * Pulihkan semua sesi assessment dari Tong Sampah
+ */
+export async function restoreAllGameSessions(): Promise<number> {
+  const { data, error } = await (supabase.from("game_sessions") as any)
+    .update({ deleted_at: null })
+    .not("deleted_at", "is", null)
+    .select("id");
+  if (error) throw friendlyDbError(error, "Gagal memulihkan semua assessment.");
+  return data ? data.length : 0;
+}
+
+/**
+ * Hapus permanen 1 sesi assessment dari Tong Sampah
+ */
+export async function permanentlyDeleteGameSession(sessionId: string): Promise<boolean> {
+  await (supabase.from("session_answers") as any).delete().eq("session_id", sessionId);
+  const { error } = await supabase.from("game_sessions").delete().eq("id", sessionId);
+  if (error) throw friendlyDbError(error, "Gagal menghapus permanen sesi assessment.");
+  return true;
+}
+
+/**
+ * Kosongkan Tong Sampah assessment secara permanen
+ */
+export async function emptyAssessmentTrash(): Promise<number> {
+  const deleted = await getDeletedGameSessions();
+  if (deleted.length === 0) return 0;
+  const ids = deleted.map((s) => s.id);
+
+  await (supabase.from("session_answers") as any).delete().in("session_id", ids);
+  const { error } = await supabase.from("game_sessions").delete().in("id", ids);
+  if (error) throw friendlyDbError(error, "Gagal mengosongkan Tong Sampah assessment.");
+  return ids.length;
 }
 
 /**
@@ -907,10 +1081,36 @@ export async function getGameSessionsReport(): Promise<GameSession[]> {
 
     const list = (data || []) as GameSession[];
     return list.filter(
-      (s) => s.status !== "in_progress" || (s.answers && s.answers.length > 0) || Number(s.final_score) > 0
+      (s) =>
+        !s.deleted_at &&
+        (s.status !== "in_progress" || (s.answers && s.answers.length > 0) || Number(s.final_score) > 0)
     );
   } catch (err) {
     console.error("Gagal query assessment report di Supabase:", err);
+    return [];
+  }
+}
+
+/**
+ * Ambil daftar sesi assessment di Tong Sampah (soft-deleted)
+ */
+export async function getDeletedGameSessions(): Promise<GameSession[]> {
+  try {
+    const { data, error } = await supabase
+      .from("game_sessions")
+      .select(`
+        *,
+        answers:session_answers (
+          *,
+          question:questions (*)
+        )
+      `)
+      .order("deleted_at", { ascending: false });
+
+    if (error) throw error;
+    return ((data || []) as GameSession[]).filter((s) => Boolean(s.deleted_at));
+  } catch (err) {
+    console.error("Gagal query tong sampah assessment di Supabase:", err);
     return [];
   }
 }
@@ -937,4 +1137,41 @@ export async function updateArgumentScore(
     console.error("Gagal update skor argumentasi di Supabase:", err);
     return false;
   }
+}
+
+/**
+ * Ambil ID soal yang sudah dijawab BENAR pada sesi aktif (tidak di Tong Sampah)
+ * untuk Kode Sesi (room_code) tertentu agar tidak digunakan lagi oleh pasangan lain.
+ */
+export async function getUsedQuestionIds(roomCode?: string): Promise<Set<string>> {
+  const usedIds = new Set<string>();
+  try {
+    const { data, error } = await supabase
+      .from("game_sessions")
+      .select(`
+        id,
+        room_code,
+        deleted_at,
+        answers:session_answers (
+          question_id,
+          is_correct
+        )
+      `);
+
+    if (error) throw error;
+
+    const targetRoom = (roomCode || "").trim().toUpperCase();
+    for (const sess of (data || []) as any[]) {
+      if (sess.deleted_at) continue;
+      if (targetRoom && (sess.room_code || "").trim().toUpperCase() !== targetRoom) continue;
+      for (const ans of sess.answers || []) {
+        if (ans.is_correct && ans.question_id) {
+          usedIds.add(ans.question_id);
+        }
+      }
+    }
+  } catch (err) {
+    console.error("Gagal memuat daftar soal terpakai di Supabase:", err);
+  }
+  return usedIds;
 }

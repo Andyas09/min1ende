@@ -2,7 +2,7 @@
 
 import React, { useEffect } from "react";
 import { VerificationFeedback } from "@/types";
-import { playApplause, playZonk, triggerCelebrationConfetti } from "@/lib/audio";
+import { playApplause, playZonk, speakIndonesian, triggerCelebrationConfetti } from "@/lib/audio";
 import { CheckCircle2, XCircle, ArrowRight, BookOpen, Trophy, Lock, AlertTriangle } from "lucide-react";
 
 interface FeedbackModalProps {
@@ -15,8 +15,20 @@ export function FeedbackModal({ feedback, onNext }: FeedbackModalProps) {
     if (feedback.isCorrect) {
       playApplause();
       triggerCelebrationConfetti();
+      if (feedback.nextLevelLabel) {
+        speakIndonesian(`Benar! Hebat, lanjut ke ${feedback.nextLevelLabel}`);
+      } else if (feedback.isGameOver) {
+        speakIndonesian("Luar biasa! Semua level berhasil diselesaikan!");
+      } else {
+        speakIndonesian("Benar! Pasanganmu tepat!");
+      }
     } else {
       playZonk();
+      if (feedback.isGameOver) {
+        speakIndonesian("Yah, kesempatan pada level ini sudah habis.");
+      } else {
+        speakIndonesian(`Kurang tepat! Sisa ${feedback.attemptsLeft ?? 0} kesempatan lagi.`);
+      }
     }
   }, [feedback]);
 
@@ -55,15 +67,23 @@ export function FeedbackModal({ feedback, onNext }: FeedbackModalProps) {
           >
             {feedback.isCorrect
               ? feedback.isGameOver
-                ? "Semua Pasangan Tuntas!"
+                ? "Semua 3 Level Tuntas!"
+                : feedback.nextLevelLabel
+                ? `Benar! Naik ke ${feedback.nextLevelLabel}`
                 : "Jawaban Tepat (SFX Tepuk Tangan!)"
-              : "ZONK! Belum Cocok"}
+              : feedback.isGameOver
+              ? "Kesempatan Habis (0/3)"
+              : `ZONK! Sisa ${feedback.attemptsLeft ?? 0} Kesempatan`}
           </span>
           <h3 className="text-2xl font-black text-slate-950 dark:text-slate-50">
             {feedback.isCorrect
               ? feedback.isGameOver
-                ? "Luar Biasa, Semua Kartu Berhasil Dicocokkan!"
+                ? "Luar Biasa, Semua 3 Level Berhasil Diselesaikan!"
+                : feedback.nextLevelLabel
+                ? `Hebat! Siap Lanjut ke ${feedback.nextLevelLabel}!`
                 : "Hebat, Pasanganmu Tepat!"
+              : feedback.isGameOver
+              ? `Kesempatan pada ${feedback.currentLevelLabel || "Level Ini"} Sudah Habis!`
               : "Yah, Pasangan Belum Tepat!"}
           </h3>
         </div>
@@ -152,8 +172,12 @@ export function FeedbackModal({ feedback, onNext }: FeedbackModalProps) {
         >
           <span>
             {feedback.isGameOver
-              ? "Lihat Hasil Akhir & Peringkat"
-              : "Lanjut ke Soal Berikutnya"}
+              ? "Lihat Nilai Akhir 3 Level"
+              : feedback.isCorrect
+              ? feedback.nextLevelLabel
+                ? `Lanjut ke ${feedback.nextLevelLabel}`
+                : "Lanjut Pasangkan Berikutnya"
+              : `Coba Lagi (Sisa ${feedback.attemptsLeft ?? 0} Kesempatan)`}
           </span>
           <ArrowRight className="w-4 h-4" />
         </button>
